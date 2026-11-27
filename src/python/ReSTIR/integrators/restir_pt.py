@@ -8,17 +8,15 @@ from utilsPT import *
 POSITION_THRESHOLD = 0.05
 NORMAL_THRESHOLD = 0.9
 
-SPATIAL_NEIGHBOR_COUNT = 1
+SPATIAL_NEIGHBOR_COUNT = 3
 SPATIAL_NEIGHBOR_RADIUS = 5
 TEMPORAL_M_CAP = 20
 
 IS_TEMPORAL_ACTIVE = True
 
 # TODO : Make Spacial Reuse Compile correctly
-IS_SPACIAL_ACTIVE = False
+IS_SPACIAL_ACTIVE = True
 
-# PATH_LENGTH : The total number of edges (counting the one from the camera to the first vertex x1)
-PATH_LENGTH = 6
 
 class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
 
@@ -38,6 +36,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         super().__init__(props)
 
         self.initial_candidates = props.get("initial_candidates", 1)
+        self.rr_depth = 5  # from ADIntegrator
         
 
     def prepare_frame(self, sensor: mi.Sensor) -> None:
@@ -218,7 +217,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
                 sampler.schedule_state()
                 dr.eval(initial_reservoir, si, valid_ray, short_path_radiance, ray, self.current_x1_buffer)
 
-                temporal_reservoir = self.sample_temporal_reuse(scene, sensor, sampler, ray, si, initial_reservoir, valid_ray, film_width, film_height, pixel_index)
+                temporal_reservoir, space_radiance = self.sample_temporal_reuse(scene, sensor, sampler, ray, si, initial_reservoir, valid_ray, film_width, film_height, pixel_index)
 
                 sampler.schedule_state()
                 dr.eval(temporal_reservoir)
@@ -299,7 +298,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             path_sampler = create_path_sampler(path_seed, width)
 
             # Trace prefix from x1 to x(k-1), then sample the ray toward xk
-            prefix_throughput, incoming_xk_pdf, ray_to_xk, prefix_radiance, xk_previous, xk_previous_delta, selected_k, valid_prefix = trace_prefix_throughput(scene=scene, path_sampler=path_sampler, nee_sampler=sampler, active=valid_ray, max_depth=PATH_LENGTH, x1=x1, ray_x0=ray)
+            prefix_throughput, incoming_xk_pdf, ray_to_xk, prefix_radiance, xk_previous, xk_previous_delta, selected_k, valid_prefix = trace_prefix_throughput(scene=scene, path_sampler=path_sampler, nee_sampler=sampler, active=valid_ray, x1=x1, ray_x0=ray)
 
             # Accumulate prefix emission (average across initial paths)
             short_path_radiance += prefix_radiance / self.initial_path_count
@@ -328,7 +327,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             short_path_radiance += dr.select(valid_xk, emission_contribution / self.initial_path_count, mi.Spectrum(0.0))
 
             # Trace postfix starting at xk
-            incoming_radiance, outgoing_direction = trace_postfix_radiance(scene=scene, xk=xk, ray_xk=ray_to_xk, path_sampler=path_sampler, nee_sampler= sampler, k= selected_k,  active=valid_xk, max_depth=PATH_LENGTH)
+            incoming_radiance, outgoing_direction = trace_postfix_radiance(scene=scene, xk=xk, ray_xk=ray_to_xk, path_sampler=path_sampler, nee_sampler= sampler, k= selected_k, rr_depth=self.rr_depth,  active=valid_xk)
 
             # Evaluate BSDF at xk for the sampled outgoing direction    
             bsdf_xk = xk.bsdf(ray_to_xk)
@@ -369,7 +368,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
 
         return current_reservoir, x1, valid_ray, short_path_radiance 
 
-    def sample_temporal_reuse(self, scene: mi.Scene, sensor: mi.Sensor, sampler: mi.Sampler, ray: mi.RayDifferential3f, si: mi.SurfaceInteraction3f, initial_reservoir: Reservoir, valid_ray: mi.Mask, film_width: int, film_height: int, pixel_index: mi.UInt32) -> Reservoir:
+    def sample_temporal_reuse(self, scene: mi.Scene, sensor: mi.Sensor, sampler: mi.Sampler, ray: mi.RayDifferential3f, si: mi.SurfaceInteraction3f, initial_reservoir: Reservoir, valid_ray: mi.Mask, film_width: int, film_height: int, pixel_index: mi.UInt32): # -> Reservoir:
         active = valid_ray
 
         # No temporal history yet
@@ -377,7 +376,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             return initial_reservoir
 
         # 1) Determine which temporal sample corresponds to our current pixel
-        previous_index, valid_reprojection = eval_previous_index(si, self.previous_camera, sensor, sampler, film_width, film_height, pixel_index, active)
+        previous_index, valid_reprojection, space_radiance = eval_previous_index(si, self.previous_camera, sensor, sampler, film_width, film_height, pixel_index, active)
 
         # Gather previous-frame reservoir
         previous_reservoir = gather_reservoir(self.previousGrid, previous_index, valid_reprojection)
@@ -394,14 +393,14 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         # If the shift mapping is not successful, we cannot use the previous sample for temporal reuse and we keep the current sample as is
         temporal_primary_ray = previous_x1_geometry.primary_ray
         current_primary_ray = mi.Ray3f(ray)
-        J, p_hat_temporal, target_bsdf_pdf, valid_shift_mapping = shift_mapping(scene=scene, temporal_preliminary_ray=temporal_primary_ray, temporal_reservoir=previous_reservoir, current_preliminary_ray=current_primary_ray, max_depth=PATH_LENGTH, active=active_history)
+        J, p_hat_temporal, target_bsdf_pdf, valid_shift_mapping = shift_mapping(scene=scene, temporal_preliminary_ray=temporal_primary_ray, temporal_reservoir=previous_reservoir, current_preliminary_ray=current_primary_ray, active=active_history)
 
 
         # Current strategy evaluated at the freshly generated initial candidate
         initial_sample_pdf = dr.select(active & (initial_reservoir.W > 0.0), initial_reservoir.select.pdf, 0.0)
 
         # Temporal strategy evaluated at the initial candidate
-        proxy_temporal_sample_pdf, _, valid_temporal_proxy = compute_shifted_pdf_proxy(scene=scene, source_primary_ray=temporal_primary_ray, target_primary_ray=current_primary_ray, candidate=initial_reservoir.select, max_k=PATH_LENGTH, active=active_history)
+        proxy_temporal_sample_pdf, _, valid_temporal_proxy = compute_shifted_pdf_proxy(scene=scene, source_primary_ray=temporal_primary_ray, target_primary_ray=current_primary_ray, candidate=initial_reservoir.select, active=active_history)
 
         proxy_temporal_sample_pdf = dr.select(valid_temporal_proxy, proxy_temporal_sample_pdf, 0.0)
 
@@ -409,7 +408,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         proxy_initial_sample_pdf = dr.select(valid_shift_mapping, target_bsdf_pdf, 0.0)
 
         # Temporal strategy evaluated at its selected candidate, expressed in the current domain
-        temporal_sample_pdf, _, valid_temporal_pdf = compute_shifted_pdf_proxy(scene=scene, source_primary_ray=temporal_primary_ray, target_primary_ray=current_primary_ray, candidate=previous_reservoir.select, max_k=PATH_LENGTH, active=active_history & valid_shift_mapping)
+        temporal_sample_pdf, _, valid_temporal_pdf = compute_shifted_pdf_proxy(scene=scene, source_primary_ray=temporal_primary_ray, target_primary_ray=current_primary_ray, candidate=previous_reservoir.select, active=active_history & valid_shift_mapping)
 
         temporal_sample_pdf = dr.select(valid_temporal_pdf, temporal_sample_pdf, 0.0)
 
@@ -421,7 +420,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         previous_reservoir.select.J = J
 
         # Compute the target radiance function of both the initial function and the target function
-        initial_p_hat = eval_p_hat(scene=scene, primary_ray=mi.Ray3f(ray), candidate=initial_reservoir.select, max_k=PATH_LENGTH, bsdf_ctx=mi.BSDFContext(), active=active & (initial_reservoir.W > 0.0), x1=si)
+        initial_p_hat = eval_p_hat(scene=scene, primary_ray=mi.Ray3f(ray), candidate=initial_reservoir.select, bsdf_ctx=mi.BSDFContext(), active=active & (initial_reservoir.W > 0.0), x1=si)
         valid_initial = initial_p_hat > 0.0
         temporal_p_hat = p_hat_temporal
 
@@ -432,7 +431,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         # Merge this reservoir with the current reservoir
         temporal_reservoir = combine_reservoirs(sampler, active, initial_reservoir_tuple, temporal_reservoir_tuple)
 
-        return temporal_reservoir
+        return temporal_reservoir, space_radiance
 
 
     def sample_spatial_reuse(self, scene: mi.Scene, sampler: mi.Sampler, ray: mi.RayDifferential3f, si: mi.SurfaceInteraction3f, initial_reservoir: Reservoir, valid_ray: mi.Mask, film_width: int, film_height: int, pixel_index: mi.UInt32) -> Reservoir:
@@ -446,7 +445,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         current_primary_ray = mi.Ray3f(ray)
 
         # 1. Evaluate the current candidate
-        current_p_hat = eval_p_hat(scene=scene, primary_ray=current_primary_ray, candidate=initial_reservoir.select, max_k=PATH_LENGTH, bsdf_ctx=bsdf_ctx, active=active & (initial_reservoir.W > 0.0), x1=si)
+        current_p_hat = eval_p_hat(scene=scene, primary_ray=current_primary_ray, candidate=initial_reservoir.select, bsdf_ctx=bsdf_ctx, active=active & (initial_reservoir.W > 0.0), x1=si)
         valid_current = (active & (initial_reservoir.W > 0.0) & (current_p_hat > 0.0) & dr.isfinite(current_p_hat))
 
         # Each entry contains:
@@ -472,7 +471,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             valid_candidate_source = strategy_enabled & (neighbor_reservoir.W > 0.0)
 
             # Shift the selected candidate
-            J, p_hat_spatial, target_bsdf_pdf, valid_shift = shift_mapping(scene=scene, temporal_preliminary_ray=neighbor_primary_ray, temporal_reservoir=neighbor_reservoir, current_preliminary_ray=current_primary_ray, max_depth=PATH_LENGTH, active=valid_candidate_source)
+            J, p_hat_spatial, target_bsdf_pdf, valid_shift = shift_mapping(scene=scene, temporal_preliminary_ray=neighbor_primary_ray, temporal_reservoir=neighbor_reservoir, current_preliminary_ray=current_primary_ray, active=valid_candidate_source)
 
             valid_shift &= (J > 0.0) & dr.isfinite(J)
             valid_shift &= (p_hat_spatial > 0.0) & dr.isfinite(p_hat_spatial)
@@ -491,7 +490,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
                 # Evaluate the strategy at THIS candidate, independently of its own selected sample
                 active_proxy = active & strategy_enabled & candidate_valid
 
-                proxy_pdf, proxy_J, valid_proxy = compute_shifted_pdf_proxy(scene=scene, source_primary_ray=strategy_primary_ray, target_primary_ray=current_primary_ray, candidate=candidate_reservoir.select, max_k=PATH_LENGTH, active=active_proxy)
+                proxy_pdf, proxy_J, valid_proxy = compute_shifted_pdf_proxy(scene=scene, source_primary_ray=strategy_primary_ray, target_primary_ray=current_primary_ray, candidate=candidate_reservoir.select, active=active_proxy)
 
                 proxy_pdf = dr.select(valid_proxy & dr.isfinite(proxy_pdf) & (proxy_pdf > 0.0), proxy_pdf, 0.0)
 
@@ -522,7 +521,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         primary_ray = mi.Ray3f(ray)
 
         # 3. Replay prefix and reconstruct preserved reconnection vertex xk
-        previous_si, xk, _, _, valid_reconnection = replay_path_to_reconnection(scene=scene, primary_ray=primary_ray, path_seed=selected_candidate.seed, k=selected_candidate.k, max_k=PATH_LENGTH, active=active, x1=si, candidate=selected_candidate, use_stored_xk=True)
+        previous_si, xk, _, _, valid_reconnection = replay_path_to_reconnection(scene=scene, primary_ray=primary_ray, path_seed=selected_candidate.seed, k=selected_candidate.k, active=active, x1=si, candidate=selected_candidate, use_stored_xk=True)
 
         # 4. Check visibility between y(k-1) and xk
         shadow_ray = previous_si.spawn_ray_to(xk.p)
@@ -530,7 +529,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         valid_reconnection &= ~occluded
 
         # 5. Evaluate complete target spectrum (including prefix throughput)
-        target_spectrum = eval_p_hat_spectrum(scene=scene, primary_ray=primary_ray, candidate=selected_candidate, max_k=PATH_LENGTH, bsdf_ctx=bsdf_ctx, active=valid_reconnection, x1=si)
+        target_spectrum = eval_p_hat_spectrum(scene=scene, primary_ray=primary_ray, candidate=selected_candidate, bsdf_ctx=bsdf_ctx, active=valid_reconnection, x1=si)
 
         # 6. Apply reservoir contribution weight
         result += dr.select(valid_reconnection, target_spectrum * reservoir.W, mi.Spectrum(0.0))
