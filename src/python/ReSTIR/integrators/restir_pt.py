@@ -441,7 +441,8 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
 
         # Each entry contains:
         # reservoir, primary_ray, p_hat, J, strategy_enabled, candidate_valid
-        strategy_data = [(initial_reservoir, si, current_p_hat, mi.Float(1.0), active, valid_current)]
+        current_strategy_data = (initial_reservoir, mi.Float(1.0), current_p_hat, mi.Float(1.0), valid_current)
+        current_reservoir = initial_reservoir
 
         # 2. Gather neighboring strategies
         for _ in range(SPATIAL_NEIGHBOR_COUNT):
@@ -466,38 +467,23 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             valid_shift &= (J > 0.0) & dr.isfinite(J)
             valid_shift &= (p_hat_spatial > 0.0) & dr.isfinite(p_hat_spatial)
 
-            strategy_data.append((neighbor_reservoir, neighbor_si, p_hat_spatial, J, strategy_enabled, valid_shift))
+            current_reservoir, _, current_p_hat, _, valid_current = current_strategy_data
 
-        # 3. Compute MIS weights for all candidates
-        combined_data = []
+            M_current = dr.select(valid_current, current_reservoir.M, 0.0)
+            M_neighbor = dr.select(valid_shift, neighbor_reservoir.M, 0.0)
 
-        for candidate_index, (candidate_reservoir, candidate_primary_ray, candidate_p_hat, candidate_J, candidate_strategy_enabled, candidate_valid) in enumerate(strategy_data):
+            M_total = M_current + M_neighbor
+            safe_M_total = dr.select(M_total > 0.0, M_total, 1.0)
 
-            candidate_pdfs = []
+            mis_current = M_current / safe_M_total
+            mis_neighbor = M_neighbor / safe_M_total
 
-            for strategy_index, (strategy_reservoir, strategy_x1, strategy_p_hat, strategy_J, strategy_enabled, strategy_candidate_valid) in enumerate(strategy_data):
+            current_strategy_data = (current_reservoir, mis_current, current_p_hat, mi.Float(1.0), valid_current)
+            new_strategy_data = (neighbor_reservoir, mis_neighbor, p_hat_spatial, J, valid_shift)
 
-                # Evaluate the strategy at THIS candidate, independently of its own selected sample
-                active_proxy = active & strategy_enabled & candidate_valid
+            current_strategy_data = binary_combine_reservoirs(sampler=sampler, active=active, current_reservoir_data=current_strategy_data, new_reservoir_data=new_strategy_data)
 
-                proxy_pdf, proxy_J, valid_proxy = compute_shifted_pdf_proxy(scene=scene, source_x1=strategy_x1, target_x1=si, candidate=candidate_reservoir.select, active=active_proxy)
-
-                proxy_pdf = dr.select(valid_proxy & dr.isfinite(proxy_pdf) & (proxy_pdf > 0.0), proxy_pdf, 0.0)
-
-                candidate_pdfs.append(proxy_pdf)
-
-            # Balance heuristic
-            mis_candidate = mis_weight(*candidate_pdfs, selected_index=candidate_index, power=1)
-
-            valid_candidate = candidate_valid & (candidate_pdfs[candidate_index] > 0.0)
-            valid_candidate &= (mis_candidate > 0.0) & dr.isfinite(mis_candidate)
-
-            combined_data.append((candidate_reservoir, mis_candidate, candidate_p_hat, candidate_J, valid_candidate))
-
-        # 4. Combine the reservoirs
-        spatial_reservoir = combine_reservoirs(sampler, active, *combined_data)
-
-        return spatial_reservoir
+        return current_strategy_data[0]
 
     def evaluate_reservoir(self, scene: mi.Scene, sampler: mi.Sampler, ray: mi.RayDifferential3f, si: mi.SurfaceInteraction3f, reservoir: Reservoir, valid_ray: mi.Mask, direct_emission: mi.Spectrum) -> mi.Spectrum:
 

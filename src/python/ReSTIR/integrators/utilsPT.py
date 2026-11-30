@@ -1012,6 +1012,50 @@ def combine_reservoirs(sampler: mi.Sampler, active: mi.Mask, *reservoir_data: tu
 
     return s
 
+def binary_combine_reservoirs(sampler: mi.Sampler, current_reservoir_data: tuple[Reservoir, mi.Float, mi.Float, mi.Float, mi.Mask], new_reservoir_data: tuple[Reservoir, mi.Float, mi.Float, mi.Float, mi.Mask], active: mi.Mask) -> tuple[Reservoir, mi.Float, mi.Float, mi.Float, mi.Mask]:
+
+    # 1. Unpack both reservoirs
+    r1, mis1, p_hat_1, J1, valid_r1 = current_reservoir_data
+    r2, mis2, p_hat_2, J2, valid_r2 = new_reservoir_data
+
+    # 2. Validate both reservoirs independently
+    active_r1 = active & valid_r1 & (r1.M > 0.0) & (r1.W > 0.0) & (mis1 > 0.0) & (p_hat_1 > 0.0) & (J1 > 0.0) & dr.isfinite(mis1) & dr.isfinite(p_hat_1) & dr.isfinite(J1)
+    active_r2 = active & valid_r2 & (r2.M > 0.0) & (r2.W > 0.0) & (mis2 > 0.0) & (p_hat_2 > 0.0) & (J2 > 0.0) & dr.isfinite(mis2) & dr.isfinite(p_hat_2) & dr.isfinite(J2)
+
+    # 3. Compute generalized RIS weights
+    w1 = mis1 * p_hat_1 * r1.W * J1
+    w2 = mis2 * p_hat_2 * r2.W * J2
+
+    active_r1 &= (w1 > 0.0) & dr.isfinite(w1)
+    active_r2 &= (w2 > 0.0) & dr.isfinite(w2)
+
+    w1 = dr.select(active_r1, w1, 0.0)
+    w2 = dr.select(active_r2, w2, 0.0)
+
+    # 4. Compute accumulated weight and proposal count
+    w_sum = w1 + w2
+    M_total = dr.select(active_r1, r1.M, 0.0) + dr.select(active_r2, r2.M, 0.0)
+
+    valid_output = (active_r1 | active_r2) & (w_sum > 0.0) & dr.isfinite(w_sum)
+
+    # 5. Select one of the two candidates
+    safe_w_sum = dr.select(valid_output, w_sum, 1.0)
+
+    replace = active_r2 & (sampler.next_1d(active_r1 & active_r2) < w2 / safe_w_sum)
+    replace |= active_r2 & ~active_r1
+
+    selected_sample = dr.select(replace, r2.select, r1.select)
+    selected_p_hat = dr.select(replace, p_hat_2, p_hat_1)
+
+    # 6. Compute final contribution weight
+    safe_p_hat = dr.select(valid_output, selected_p_hat, 1.0)
+    W = dr.select(valid_output, w_sum / safe_p_hat, 0.0)
+
+    combined_reservoir = Reservoir(select=selected_sample, w_sum=dr.select(valid_output, w_sum * M_total, 0.0), M=dr.select(valid_output, M_total, 0.0), W=W)
+
+    # 7. Construct the combined reservoir
+    return combined_reservoir, mi.Float(1.0), dr.select(valid_output, selected_p_hat, 0.0), mi.Float(1.0), valid_output
+
 
 def reconstruct_reconnection_vertex(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, candidate: Sample, active: mi.Mask) -> tuple[mi.SurfaceInteraction3f, mi.Mask]:
     pi = candidate.surfaceInformation
