@@ -159,43 +159,6 @@ class Reservoir:
         safe_p_hat = dr.select(active_r, p_hat_selected, 1.0)
         self.W = dr.select(active_r, self.w_sum / (safe_M * safe_p_hat) ,0.0)
 
-@dataclass
-class X1_Geometry_Buffer:
-    # Position of the primary vertex of the path
-    x1_pos: mi.Point3f = field(default_factory=mi.Point3f)
-
-    # Normal of the primary vertex of the path
-    x1_norm: mi.Normal3f = field(default_factory=mi.Normal3f)
-
-    # Primary ray direction of the path
-    primary_ray: mi.Ray3f = field(default_factory=mi.Ray3f)
-
-    # Mask to indicate which lanes are valid
-    valid: mi.Mask = field(default_factory=mi.Mask)
-
-    @staticmethod
-    def empty(width: int):
-        return X1_Geometry_Buffer(
-            x1_pos=dr.zeros(mi.Point3f, width),
-            x1_norm=dr.zeros(mi.Normal3f, width),
-            primary_ray=dr.zeros(mi.Ray3f, width),
-            valid=dr.zeros(mi.Bool, width)
-        )
-
-def gather_x1_geometry_buffer(buffer: X1_Geometry_Buffer, index: mi.UInt32, active: mi.Mask) -> X1_Geometry_Buffer:
-    return X1_Geometry_Buffer(
-        x1_pos=dr.gather(mi.Point3f, buffer.x1_pos, index, active),
-        x1_norm=dr.gather(mi.Normal3f, buffer.x1_norm, index, active),
-        primary_ray=dr.gather(mi.Ray3f, buffer.primary_ray, index, active),
-        valid=dr.gather(mi.Mask, buffer.valid, index, active)
-    )
-
-def scatter_x1_geometry_buffer(target: X1_Geometry_Buffer, source: X1_Geometry_Buffer, index: mi.UInt32, active: mi.Mask):
-    dr.scatter(target.x1_pos, source.x1_pos, index, active=active)
-    dr.scatter(target.x1_norm, source.x1_norm, index, active=active)
-    dr.scatter(target.primary_ray, source.primary_ray, index, active=active)
-    dr.scatter(target.valid, source.valid, index, active=active)
-
 
 def seed_pixel(pixel_index: mi.UInt32, frame_index: mi.UInt32) -> mi.UInt32:
     seed, _ = mi.sample_tea_32(pixel_index, frame_index)
@@ -410,7 +373,7 @@ def trace_prefix_throughput(scene: mi.Scene, path_sampler: dr.llvm.ad.PCG32 | dr
 
 
 @dr.syntax
-def trace_postfix_radiance(scene: mi.Scene, xk: mi.SurfaceInteraction3f, ray_xk: mi.RayDifferential3f, path_sampler: dr.llvm.ad.PCG32 | dr.cuda.ad.PCG32, nee_sampler: mi.Sampler, k: mi.UInt32, rr_depth: int, active: mi.Mask) -> tuple[mi.Spectrum, mi.Vector3f]:
+def trace_postfix_radiance(scene: mi.Scene, xk: mi.SurfaceInteraction3f, ray_xk: mi.Ray3f, path_sampler: dr.llvm.ad.PCG32 | dr.cuda.ad.PCG32, nee_sampler: mi.Sampler, k: mi.UInt32, rr_depth: int, active: mi.Mask) -> tuple[mi.Spectrum, mi.Vector3f]:
 
     # 1. Initialize accumulated radiance and throughput
     width = dr.width(xk.p)
@@ -523,10 +486,10 @@ def create_path_sampler(path_seed: mi.UInt32, width: int) -> dr.llvm.ad.PCG32 | 
     return rng
 
 
-def eval_p_hat_spectrum(scene: mi.Scene, primary_ray: mi.Ray3f, candidate: Sample, bsdf_ctx: mi.BSDFContext, active: mi.Mask, x1: mi.SurfaceInteraction3f | None = None) -> mi.Spectrum:
+def eval_p_hat_spectrum(scene: mi.Scene, x1: mi.SurfaceInteraction3f, candidate: Sample, bsdf_ctx: mi.BSDFContext, active: mi.Mask) -> mi.Spectrum:
 
      # 1. Replay the prefix and reconstruct the preserved xk
-    previous_si, reconnection_si, prefix_throughput, _, valid = replay_path_to_reconnection(scene=scene, primary_ray=primary_ray, path_seed=candidate.seed, k=candidate.k, active=active, x1=x1, candidate=candidate, use_stored_xk=True)
+    previous_si, reconnection_si, prefix_throughput, _, valid = replay_path_to_reconnection(scene=scene, x1=x1, path_seed=candidate.seed, k=candidate.k, active=active, candidate=candidate, use_stored_xk=True)
 
     # 2. Evaluate BSDF at y(k-1) toward preserved xk
     delta = reconnection_si.p - previous_si.p
@@ -547,10 +510,10 @@ def eval_p_hat_spectrum(scene: mi.Scene, primary_ray: mi.Ray3f, candidate: Sampl
     return dr.select(valid, target_spectrum, mi.Spectrum(0.0))
 
 
-def eval_p_hat(scene: mi.Scene, primary_ray: mi.Ray3f, candidate: Sample, bsdf_ctx: mi.BSDFContext, active: mi.Mask, x1: mi.SurfaceInteraction3f | None = None) -> mi.Float:
+def eval_p_hat(scene: mi.Scene, x1: mi.SurfaceInteraction3f, candidate: Sample, bsdf_ctx: mi.BSDFContext, active: mi.Mask) -> mi.Float:
 
-    target_spectrum = eval_p_hat_spectrum(scene=scene, primary_ray=primary_ray, candidate=candidate, bsdf_ctx=bsdf_ctx, active=active, x1=x1)
-    p_hat = mi.luminance( mi.unpolarized_spectrum(target_spectrum), primary_ray.wavelengths, active)
+    target_spectrum = eval_p_hat_spectrum(scene=scene, x1=x1, candidate=candidate, bsdf_ctx=bsdf_ctx, active=active)
+    p_hat = mi.luminance( mi.unpolarized_spectrum(target_spectrum), x1.wavelengths, active)
 
     return dr.select(active & dr.isfinite(p_hat) & (p_hat > 0.0), p_hat, 0.0)
 
@@ -594,7 +557,7 @@ def eval_xk_contribution(xk: mi.SurfaceInteraction3f, candidate: Sample, bsdf_ct
 
 
 # Get the indexes of the previous frame reservoirs that correspond to the current frame pixels
-def eval_previous_index(si: mi.SurfaceInteraction3f, previous_sensor: mi.Sensor, current_sensor: mi.Sensor, sampler: mi.Sampler,  film_width: int, film_height: int, pixel_index: mi.UInt32, active: mi.Mask): #  -> tuple[mi.UInt32, mi.Bool]
+def eval_previous_index(si: mi.SurfaceInteraction3f, previous_sensor: mi.Sensor, current_sensor: mi.Sensor, sampler: mi.Sampler,  film_width: int, film_height: int, pixel_index: mi.UInt32, active: mi.Mask) -> tuple[mi.UInt32, mi.Bool]:
 
     # Current world-space surface point -> previous sensor
     ds, _ = previous_sensor.sample_direction(si, sampler.next_2d(active), active)
@@ -609,16 +572,14 @@ def eval_previous_index(si: mi.SurfaceInteraction3f, previous_sensor: mi.Sensor,
     # Reprojection must fall inside the image
     valid &= ((x >= 0.0) & (x < film_width) & (y >= 0.0) & (y < film_height))
 
-     # film coordinates -> discrete pixel
-    previous_x = mi.UInt32(dr.clamp(x, 0, film_width - 1))
-    previous_y = mi.UInt32(dr.clamp(y, 0, film_height - 1))
+    # film coordinates -> discrete pixel
+    previous_x = mi.UInt32(dr.floor(x))
+    previous_y = mi.UInt32(dr.floor(y))
 
     # 2D pixel -> collumn-major reservoir index
     previous_index = previous_x + previous_y * film_width
 
-    space_radiance = mi.Color3d(x / film_width, y / film_height, 0)
-
-    return previous_index, valid, space_radiance
+    return previous_index, valid
 
 
 # samples uniformly from a square neighborhood
@@ -653,16 +614,15 @@ def eval_selected_neighbor(sampler: mi.Sampler,  film_width: int, film_height: i
 
     return neighbor_index, valid_neighbor
 
-def shift_mapping(scene: mi.Scene, temporal_preliminary_ray: mi.Ray3f, temporal_reservoir: Reservoir, current_preliminary_ray: mi.Ray3f , active: mi.Mask) -> tuple[mi.Float, mi.Float, mi.Float, mi.Mask]:
+def shift_mapping(scene: mi.Scene, source_x1: mi.SurfaceInteraction3f, target_x1: mi.SurfaceInteraction3f, temporal_reservoir: Reservoir, active: mi.Mask) -> tuple[mi.Float, mi.Float, mi.Float, mi.Mask]:
     bsdf_ctx = mi.BSDFContext()
     candidate = temporal_reservoir.select
-    width = dr.width(current_preliminary_ray)
+    width = dr.width(target_x1.p)
 
     # 1. Construct the needed vertices for our shift mappign
     # TO OPTIMIZE : can use geometric buffer of x1 for the path x
-    xk_previous, xk, _, _, valid_replay_xk  = replay_path_to_reconnection(scene=scene, primary_ray=temporal_preliminary_ray, path_seed=candidate.seed, k=candidate.k, active=active, x1 = None, candidate= candidate, use_stored_xk=True)
-    # TODO : is the path "y" using the right seed for replay ? 
-    yk_previous, _, yk_prefix_throughput, prefix_path_pdf_y, valid_replay_yk = replay_path_to_reconnection(scene=scene, primary_ray=current_preliminary_ray, path_seed=candidate.seed, k=candidate.k, active=active, x1 = None, candidate= candidate, use_stored_xk=True)
+    xk_previous, xk, _, _, valid_replay_xk  = replay_path_to_reconnection(scene=scene, x1=source_x1, path_seed=candidate.seed, k=candidate.k, active=active, candidate= candidate, use_stored_xk=True)
+    yk_previous, _, yk_prefix_throughput, prefix_path_pdf_y, valid_replay_yk = replay_path_to_reconnection(scene=scene, x1=target_x1, path_seed=candidate.seed, k=candidate.k, active=active, candidate= candidate, use_stored_xk=True)
     valid = active & valid_replay_xk & valid_replay_yk & xk_previous.is_valid() & xk.is_valid() & yk_previous.is_valid()
 
     # 2. Verify that the shift mapping is feasible
@@ -792,7 +752,7 @@ def shift_mapping_criterions(scene: mi.Scene, yk_previous: mi.SurfaceInteraction
     return active_criterions
 
 
-def compute_shifted_pdf_proxy(scene: mi.Scene, source_primary_ray: mi.Ray3f, target_primary_ray: mi.Ray3f, candidate: Sample, active: mi.Mask) -> tuple[mi.Float, mi.Float, mi.Mask]:
+def compute_shifted_pdf_proxy(scene: mi.Scene, source_x1: mi.SurfaceInteraction3f, target_x1: mi.SurfaceInteraction3f, candidate: Sample, active: mi.Mask) -> tuple[mi.Float, mi.Float, mi.Mask]:
 
     bsdf_ctx = mi.BSDFContext()
 
@@ -800,11 +760,11 @@ def compute_shifted_pdf_proxy(scene: mi.Scene, source_primary_ray: mi.Ray3f, tar
     valid = active & (candidate.k >= 2) & candidate.surfaceInformation.is_valid()
 
     # 2. Replay source prefix and reconstruct preserved xk
-    source_previous, source_xk, _, _, valid_source = replay_path_to_reconnection(scene=scene, primary_ray=source_primary_ray, path_seed=candidate.seed, k=candidate.k, active=valid, candidate=candidate, use_stored_xk=True)
+    source_previous, source_xk, _, _, valid_source = replay_path_to_reconnection(scene=scene, x1=source_x1, path_seed=candidate.seed, k=candidate.k, active=valid, candidate=candidate, use_stored_xk=True)
     valid &= valid_source
 
     # 3. Replay target prefix and reconstruct the same preserved xk
-    target_previous, target_xk, _, target_prefix_pdf, valid_target = replay_path_to_reconnection(scene=scene, primary_ray=target_primary_ray, path_seed=candidate.seed, k=candidate.k, active=valid, candidate=candidate, use_stored_xk=True)
+    target_previous, target_xk, _, target_prefix_pdf, valid_target = replay_path_to_reconnection(scene=scene, x1=target_x1, path_seed=candidate.seed, k=candidate.k, active=valid, candidate=candidate, use_stored_xk=True)
     valid &= valid_target
 
     # 4. Validate source and target reconnection compatibility
@@ -844,22 +804,16 @@ def compute_shifted_pdf_proxy(scene: mi.Scene, source_primary_ray: mi.Ray3f, tar
     return proxy_pdf, J, valid
 
 @dr.syntax
-def replay_path_to_reconnection(scene: mi.Scene, primary_ray: mi.Ray3f, path_seed: mi.UInt32, k: mi.UInt32, active: mi.Mask, x1: mi.SurfaceInteraction3f | None = None, candidate: Sample | None = None, use_stored_xk: bool = False) -> tuple[mi.SurfaceInteraction3f, mi.SurfaceInteraction3f, mi.Spectrum, mi.Float, mi.Mask]:
+def replay_path_to_reconnection(scene: mi.Scene, x1: mi.SurfaceInteraction3f, path_seed: mi.UInt32, k: mi.UInt32, active: mi.Mask, candidate: Sample | None = None, use_stored_xk: bool = False) -> tuple[mi.SurfaceInteraction3f, mi.SurfaceInteraction3f, mi.Spectrum, mi.Float, mi.Mask]:
     
     if use_stored_xk and candidate is None:
         raise ValueError("candidate is required when use_stored_xk=True.")
 
-    width = dr.width(primary_ray)
+    width = dr.width(x1.p)
     bsdf_ctx = mi.BSDFContext()
     path_sampler = create_path_sampler(path_seed, width)
     prefix_throughput = dr.full(mi.Spectrum, 1.0, width)
-    prefix_pdf = dr.full(mi.Float, 1.0, width)
-
-    # 1. Initialize x1
-    current_ray = mi.Ray3f(primary_ray)
-
-    if x1 is None:
-        x1 = scene.ray_intersect(current_ray, ray_flags=mi.RayFlags.All, coherent=False, active=active)
+    prefix_pdf = dr.full(mi.Float, 1.0, width) 
 
     current_si = x1
     valid = active & current_si.is_valid() & (k >= 2)
@@ -886,7 +840,7 @@ def replay_path_to_reconnection(scene: mi.Scene, primary_ray: mi.Ray3f, path_see
         trace = continue_path
 
         # Sample the current vertex BSDF
-        bsdf = current_si.bsdf(current_ray)
+        bsdf = current_si.bsdf()
         sample1 = path_sampler.next_float(mi.Float, trace)
         sample2 = mi.Point2f(path_sampler.next_float(mi.Float, trace), path_sampler.next_float(mi.Float, trace))
         bs, bsdf_weight= bsdf.sample(bsdf_ctx, current_si, sample1, sample2, trace)
@@ -916,7 +870,6 @@ def replay_path_to_reconnection(scene: mi.Scene, primary_ray: mi.Ray3f, path_see
 
         # Advance only the lanes that still need more vertices
         current_si = dr.select(continue_path, next_si, current_si)
-        current_ray = dr.select(continue_path, next_ray, current_ray)
         i += 1
 
         # Check if another iteration is needed
@@ -1013,6 +966,8 @@ def reconnection_jacobian(source_vertex: mi.Point3f, target_vertex: mi.Point3f, 
 # mi.Float : Forward Jacobian
 # mi.Masl : Validity mask
 #          ]
+
+# TODO : make combination between only two reservoirs onlty and recursively merge reservoirs
 def combine_reservoirs(sampler: mi.Sampler, active: mi.Mask, *reservoir_data: tuple[Reservoir, mi.Float, mi.Float, mi.Float, mi.Mask]) -> Reservoir:
 
     # Initialize output reservoir
