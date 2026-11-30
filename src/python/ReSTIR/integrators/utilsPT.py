@@ -557,26 +557,31 @@ def eval_xk_contribution(xk: mi.SurfaceInteraction3f, candidate: Sample, bsdf_ct
 
 
 # Get the indexes of the previous frame reservoirs that correspond to the current frame pixels
-def eval_previous_index(si: mi.SurfaceInteraction3f, previous_sensor: mi.Sensor, current_sensor: mi.Sensor, sampler: mi.Sampler,  film_width: int, film_height: int, pixel_index: mi.UInt32, active: mi.Mask) -> tuple[mi.UInt32, mi.Bool]:
+def eval_previous_index(si: mi.SurfaceInteraction3f, previous_world_to_sample: mi.Matrix4f, film_width: int, film_height: int, active: mi.Mask) -> tuple[mi.UInt32, mi.Mask]:
 
-    # Current world-space surface point -> previous sensor
-    ds, _ = previous_sensor.sample_direction(si, sampler.next_2d(active), active)
+    world_position = mi.Vector4f(si.p.x, si.p.y, si.p.z, 1.0)
+    projected_position = previous_world_to_sample @ world_position
+    valid = active & (projected_position.w > 0.0) & dr.isfinite(projected_position.w)
+    safe_w = dr.select(valid, projected_position.w, 1.0)
 
     # Sensor could successfully connect to this point
-    valid = active & (ds.pdf > 0)
+    valid = active & (projected_position.w > 0.0) & dr.isfinite(projected_position.w)
+    safe_w = dr.select(valid, projected_position.w, 1.0)
 
     # film coordinates
-    x = ds.uv.x
-    y = ds.uv.y
+    u = projected_position.x / safe_w
+    v = projected_position.y / safe_w
+    z = projected_position.z / safe_w
 
     # Reprojection must fall inside the image
-    valid &= ((x >= 0.0) & (x < film_width) & (y >= 0.0) & (y < film_height))
+    valid &= dr.isfinite(u) & dr.isfinite(v) & dr.isfinite(z)
+    valid &= (u >= 0.0) & (u < 1.0) & (v >= 0.0) & (v < 1.0)
+    valid &= (z >= 0.0) & (z <= 1.0)
 
     # film coordinates -> discrete pixel
-    previous_x = mi.UInt32(dr.floor(x))
-    previous_y = mi.UInt32(dr.floor(y))
+    previous_x = mi.UInt32(dr.floor(u * film_width))
+    previous_y = mi.UInt32(dr.floor(v * film_height))
 
-    # 2D pixel -> collumn-major reservoir index
     previous_index = previous_x + previous_y * film_width
 
     return previous_index, valid
@@ -1127,6 +1132,15 @@ def reconstruct_reconnection_vertex(scene: mi.Scene, current_si: mi.SurfaceInter
 
     return xk, valid
 
+
+def compute_world_to_sample(sensor: mi.Sensor) -> mi.Matrix4f:
+
+    world_to_camera = sensor.world_transform().inverse()
+    camera_to_sample = sensor.projection_transform()
+
+    return camera_to_sample.matrix @ world_to_camera.matrix
+
+
 def apply_M_cap(previous_reservoir : Reservoir, m_cap: int):
     old_M = previous_reservoir.M
     new_M = dr.minimum(old_M, m_cap)
@@ -1134,6 +1148,7 @@ def apply_M_cap(previous_reservoir : Reservoir, m_cap: int):
 
     previous_reservoir.w_sum *= scale
     previous_reservoir.M = new_M
+
 
 def russian_roulette(throughput: mi.Spectrum, eta: mi.Float, depth: mi.UInt32, rr_depth: int, sample: mi.Float, active: mi.Mask) -> tuple[mi.Spectrum, mi.Float, mi.Mask]:
 

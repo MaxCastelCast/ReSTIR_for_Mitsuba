@@ -696,9 +696,8 @@ class MitsubaRenderer:
 
 
         # Initialize ReSTIR temporal state outside dr.freeze
-        if isinstance(self.integrator, restir_di.Restir_Di_Integrator) or isinstance(self.integrator, restir_gi.Restir_Gi_Integrator) or isinstance(self.integrator, restir_pt.Restir_PT_Integrator):
-            if self.integrator.previous_camera is None:
-                self.integrator.prepare_frame(self.sensor)
+        if isinstance(self.integrator, (restir_di.Restir_Di_Integrator, restir_gi.Restir_Gi_Integrator, restir_pt.Restir_PT_Integrator)):
+            self.integrator.prepare_frame(self.sensor)
 
         self.accum, albedo, normals = render_frame(
             self.scene,

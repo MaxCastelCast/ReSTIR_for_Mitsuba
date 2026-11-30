@@ -14,7 +14,6 @@ TEMPORAL_M_CAP = 20
 
 IS_TEMPORAL_ACTIVE = True
 
-# TODO : Make Spacial Reuse Compile correctly
 IS_SPACIAL_ACTIVE = True
 
 
@@ -23,7 +22,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
     # Grid containing the reservoirs of the previous frame
     previousGrid: Reservoir = None
     currentGrid: Reservoir = None
-    previous_camera: mi.Sensor = None
+    previous_world_to_sample: mi.Matrix4f = None
 
     previous_x1: mi.SurfaceInteraction3f = None
     current_x1: mi.SurfaceInteraction3f = None
@@ -40,46 +39,16 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         
 
     def prepare_frame(self, sensor: mi.Sensor) -> None:
-        if self.previous_camera is not None:
+        if self.previous_world_to_sample is not None:
             return
 
-        if not isinstance(sensor, mi.ProjectiveCamera):
-            raise TypeError(
-                f"ReSTIR DI requires a ProjectiveCamera, got {type(sensor)}"
-            )
-
-        film = sensor.film()
-        film_size = film.crop_size()
-
-        # Convert the JIT transform to a scalar CPU transform
-        to_world = mi.ScalarTransform4f(
-            dr.slice(sensor.world_transform().matrix, 0)
-        )
-
-        self.previous_camera = mi.load_dict({
-            "type": "perspective",
-            "to_world": to_world,
-            "film": {
-                "type": "hdrfilm",
-                "width": int(film_size[0]),
-                "height": int(film_size[1]),
-            }
-        })
+        self.previous_world_to_sample = compute_world_to_sample(sensor)
+        dr.eval(self.previous_world_to_sample)
 
 
     def prepare_next_frame(self, sensor: mi.Sensor) -> None:
-        if self.previous_camera is None:
-            return
-
-        # Extract current camera transform as a scalar transform
-        to_world = mi.ScalarTransform4f(
-            dr.slice(sensor.world_transform().matrix, 0)
-        )
-
-        # Update previous_camera
-        params = mi.traverse(self.previous_camera)
-        params["to_world"] = mi.Transform4f(to_world)
-        params.update()
+        self.previous_world_to_sample = compute_world_to_sample(sensor)
+        dr.eval(self.previous_world_to_sample)
 
     def sample_rays(
             self,
@@ -367,11 +336,11 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         active = valid_ray
 
         # No temporal history yet
-        if not IS_TEMPORAL_ACTIVE or self.previous_camera is None or self.previous_x1 is None:
+        if not IS_TEMPORAL_ACTIVE or self.previous_world_to_sample is None or self.previous_x1 is None:
             return initial_reservoir
 
         # 1) Determine which temporal sample corresponds to our current pixel
-        previous_index, valid_reprojection = eval_previous_index(si, self.previous_camera, sensor, sampler, film_width, film_height, pixel_index, active)
+        previous_index, valid_reprojection = eval_previous_index(si, self.previous_world_to_sample, film_width, film_height, active)
 
         # Gather previous-frame reservoir
         previous_reservoir = gather_reservoir(self.previousGrid, previous_index, valid_reprojection)
@@ -425,11 +394,10 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
 
         return temporal_reservoir
 
-
+    @dr.syntax
     def sample_spatial_reuse(self, scene: mi.Scene, sampler: mi.Sampler, si: mi.SurfaceInteraction3f, initial_reservoir: Reservoir, valid_ray: mi.Mask, film_width: int, film_height: int, pixel_index: mi.UInt32) -> Reservoir:
 
-
-        if not IS_SPACIAL_ACTIVE:
+        if dr.hint(not IS_SPACIAL_ACTIVE, mode="scalar"):
             return initial_reservoir
 
         active = valid_ray
@@ -445,7 +413,8 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         current_reservoir = initial_reservoir
 
         # 2. Gather neighboring strategies
-        for _ in range(SPATIAL_NEIGHBOR_COUNT):
+        i = mi.UInt32(0)
+        while i < SPATIAL_NEIGHBOR_COUNT:
 
             neighbor_index, valid_neighbor = eval_selected_neighbor(sampler, film_width, film_height, pixel_index, SPATIAL_NEIGHBOR_RADIUS, active)
             neighbor_reservoir = gather_reservoir(initial_reservoir, neighbor_index, valid_neighbor)
@@ -482,6 +451,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             new_strategy_data = (neighbor_reservoir, mis_neighbor, p_hat_spatial, J, valid_shift)
 
             current_strategy_data = binary_combine_reservoirs(sampler=sampler, active=active, current_reservoir_data=current_strategy_data, new_reservoir_data=new_strategy_data)
+            i += 1
 
         return current_strategy_data[0]
 
