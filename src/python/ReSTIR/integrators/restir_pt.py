@@ -351,28 +351,28 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         # Try to perform a shift mapping between the previous and current samples for temporal reuse
         # If the shift mapping is successful, we can use the previous sample for temporal reuse
         # If the shift mapping is not successful, we cannot use the previous sample for temporal reuse and we keep the current sample as is
-        J, p_hat_temporal, target_bsdf_pdf, valid_shift_mapping = shift_mapping(scene=scene, source_x1=previous_x1, target_x1=self.current_x1, temporal_reservoir=previous_reservoir, active=active_history)
+        J, p_hat_temporal, target_bsdf_pdf, temporal_sample_pdf, valid_shift_mapping = shift_mapping(scene=scene, source_x1=previous_x1, target_x1=self.current_x1, temporal_reservoir=previous_reservoir, active=active_history)
 
         # Current strategy evaluated at the freshly generated initial candidate
         initial_sample_pdf = dr.select(active & (initial_reservoir.W > 0.0), initial_reservoir.select.pdf, 0.0)
 
-        # Temporal strategy evaluated at the initial candidate
-        proxy_temporal_sample_pdf, _, valid_temporal_proxy = compute_shifted_pdf_proxy(scene=scene, source_x1=previous_x1, target_x1=si, candidate=initial_reservoir.select, active=active_history)
-
+        # Temporal strategy evaluated at the initial candidate: qt(Y0)
+        proxy_temporal_sample_pdf, _, valid_temporal_proxy = compute_shifted_pdf_proxy(scene=scene, source_x1=previous_x1, target_x1=si, candidate=initial_reservoir.select, active=active_history & (initial_reservoir.W > 0.0))
         proxy_temporal_sample_pdf = dr.select(valid_temporal_proxy, proxy_temporal_sample_pdf, 0.0)
 
-        # Current strategy evaluated at the shifted temporal candidate
+        # Current strategy evaluated at the shifted temporal candidate: q0(Yt)
         proxy_initial_sample_pdf = dr.select(valid_shift_mapping, target_bsdf_pdf, 0.0)
 
-        # Temporal strategy evaluated at its selected candidate, expressed in the current domain
-        temporal_sample_pdf, _, valid_temporal_pdf = compute_shifted_pdf_proxy(scene=scene,  source_x1=previous_x1,  target_x1=si,candidate=previous_reservoir.select, active=active_history & valid_shift_mapping)
+        # Temporal strategy evaluated at its own shifted candidate: qt(Yt)
+        temporal_sample_pdf = dr.select(valid_shift_mapping, temporal_sample_pdf, 0.0)
 
-        temporal_sample_pdf = dr.select(valid_temporal_pdf, temporal_sample_pdf, 0.0)
+        # Validate the temporal candidate's PDF proxy
+        valid_shift_mapping &= (temporal_sample_pdf > 0.0) & dr.isfinite(temporal_sample_pdf)
 
         # Compute the MIS weights
         M_initial = initial_reservoir.M
         M_temporal = previous_reservoir.M
-        mis_initial = mis_weight(initial_sample_pdf, proxy_temporal_sample_pdf, selected_index=0, power=1,  sample_counts=(M_initial, M_temporal))
+        mis_initial = mis_weight(initial_sample_pdf, proxy_temporal_sample_pdf, selected_index=0, power=1, sample_counts=(M_initial, M_temporal))
         mis_temporal = mis_weight(temporal_sample_pdf, proxy_initial_sample_pdf, selected_index=0, power=1, sample_counts=(M_temporal, M_initial))
 
         # Add the new jacobian for the shift mapping in the temporal sample
@@ -392,6 +392,8 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
 
         return temporal_reservoir
 
+
+# TODO : why two loops, shouldn't we use only one ? 
     @dr.syntax
     def sample_spatial_reuse(self, scene: mi.Scene, sampler: mi.Sampler, si: mi.SurfaceInteraction3f, initial_reservoir: Reservoir, valid_ray: mi.Mask, film_width: int, film_height: int, pixel_index: mi.UInt32) -> Reservoir:
 
@@ -399,59 +401,111 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             return initial_reservoir
 
         active = valid_ray
+        width = dr.width(pixel_index)
         bsdf_ctx = mi.BSDFContext()
 
-        # 1. Evaluate the current candidate
-        current_p_hat = eval_p_hat(scene=scene, x1=si, candidate=initial_reservoir.select, bsdf_ctx=bsdf_ctx, active=active & (initial_reservoir.W > 0.0))
-        valid_current = (active & (initial_reservoir.W > 0.0) & (current_p_hat > 0.0) & dr.isfinite(current_p_hat))
+        # 1. Preserve the canonical reservoir
+        canonical = initial_reservoir
+        M0 = dr.select(active, canonical.M, 0.0)
 
-        # Each entry contains:
-        # reservoir, primary_ray, p_hat, J, strategy_enabled, candidate_valid
-        current_strategy_data = (initial_reservoir, mi.Float(1.0), current_p_hat, mi.Float(1.0), valid_current)
-        current_reservoir = initial_reservoir
+        # Evaluate the canonical target function
+        canonical_p_hat = eval_p_hat(scene=scene, x1=si, candidate=canonical.select, bsdf_ctx=bsdf_ctx, active=active & (canonical.W > 0.0))
+        valid_canonical = active & (canonical.W > 0.0) & (canonical_p_hat > 0.0) & dr.isfinite(canonical_p_hat)
 
-        # 2. Gather neighboring strategies
+        # Evaluate the canonical strategy at its own candidate
+        q0_y0, _, valid_canonical_pdf = compute_shifted_pdf_proxy(scene=scene, source_x1=si, target_x1=si, candidate=canonical.select, active=valid_canonical)
+        q0_y0 = dr.select(valid_canonical_pdf, q0_y0, 0.0)
+
+        # 2. Allocate neighboring strategy buffers
+        neighbor_indices = dr.zeros(mi.UInt32, width * SPATIAL_NEIGHBOR_COUNT)
+        neighbor_masks = dr.zeros(mi.Bool, width * SPATIAL_NEIGHBOR_COUNT)
+        lane_index = dr.arange(mi.UInt32, width)
+
+        S = dr.zeros(mi.Float, width)
         i = mi.UInt32(0)
-        while i < SPATIAL_NEIGHBOR_COUNT:
+
+        # 3. Gather neighboring strategies and compute S
+        while dr.hint(i < SPATIAL_NEIGHBOR_COUNT, mode="symbolic"):
 
             neighbor_index, valid_neighbor = eval_selected_neighbor(sampler, film_width, film_height, pixel_index, SPATIAL_NEIGHBOR_RADIUS, active)
+
             neighbor_reservoir = dr.gather(Reservoir, initial_reservoir, neighbor_index, valid_neighbor)
             neighbor_si = dr.gather(mi.SurfaceInteraction3f, self.current_x1, neighbor_index, valid_neighbor)
 
-            # Primary-surface compatibility
+            # Primary surface compatibility
             position_difference = dr.norm(si.p - neighbor_si.p)
             normal_similarity = dr.dot(si.n, neighbor_si.n)
 
-            strategy_enabled = valid_neighbor & neighbor_si.is_valid()
+            strategy_enabled = active & valid_neighbor & neighbor_si.is_valid()
             strategy_enabled &= (position_difference < POSITION_THRESHOLD) & (normal_similarity > NORMAL_THRESHOLD)
+            strategy_enabled &= neighbor_reservoir.M > 0.0
 
-            # A strategy can participate even if its selected sample cannot be shifted
+            # Accumulate participating sample counts
+            Mi = dr.select(strategy_enabled, neighbor_reservoir.M, 0.0)
+            S += Mi
+
+            # Store the neighboring strategy
+            buffer_index = i * width + lane_index
+            dr.scatter(neighbor_indices, neighbor_index, buffer_index, strategy_enabled)
+            dr.scatter(neighbor_masks, strategy_enabled, buffer_index)
+
+            i += 1
+
+        # 4. Initialize the accumulation reservoir
+        accumulator = Reservoir.empty(width)
+        accumulator_data = (accumulator, dr.full(mi.Float, 1.0, width), dr.zeros(mi.Float, width), dr.full(mi.Float, 1.0, width), dr.zeros(mi.Bool, width))
+
+        canonical_mis = dr.zeros(mi.Float, width)
+        i = mi.UInt32(0)
+
+        # 5. Compute pairwise MIS and merge neighboring reservoirs
+        while dr.hint(i < SPATIAL_NEIGHBOR_COUNT, mode="symbolic"):
+
+            # Retrieve the neighboring strategy
+            buffer_index = i * width + lane_index
+            neighbor_index = dr.gather(mi.UInt32, neighbor_indices, buffer_index)
+            strategy_enabled = dr.gather(mi.Bool, neighbor_masks, buffer_index) & active
+
+            neighbor_reservoir = dr.gather(Reservoir, initial_reservoir, neighbor_index, strategy_enabled)
+            neighbor_si = dr.gather(mi.SurfaceInteraction3f, self.current_x1, neighbor_index, strategy_enabled)
+
+            Mi = dr.select(strategy_enabled, neighbor_reservoir.M, 0.0)
+
+            # Shift the neighboring candidate into the canonical domain
             valid_candidate_source = strategy_enabled & (neighbor_reservoir.W > 0.0)
-
-            # Shift the selected candidate
-            J, p_hat_spatial, target_bsdf_pdf, valid_shift = shift_mapping(scene=scene, source_x1=neighbor_si, target_x1=si, temporal_reservoir=neighbor_reservoir, active=valid_candidate_source)
+            J, p_hat_spatial, target_bsdf_pdf, qi_yi, valid_shift = shift_mapping(scene=scene, source_x1=neighbor_si, target_x1=si, temporal_reservoir=neighbor_reservoir, active=valid_candidate_source)
 
             valid_shift &= (J > 0.0) & dr.isfinite(J)
             valid_shift &= (p_hat_spatial > 0.0) & dr.isfinite(p_hat_spatial)
 
-            current_reservoir, _, current_p_hat, _, valid_current = current_strategy_data
+            # Canonical strategy evaluated at the neighboring candidate
+            q0_yi = dr.select(valid_shift, target_bsdf_pdf, 0.0)
+            valid_neighbor_proxy = valid_shift & (qi_yi > 0.0) & dr.isfinite(qi_yi)
 
-            M_current = dr.select(valid_current, current_reservoir.M, 0.0)
-            M_neighbor = dr.select(valid_shift, neighbor_reservoir.M, 0.0)
+            # Neighboring strategy evaluated at the canonical candidate
+            qi_y0, _, valid_canonical_proxy = compute_shifted_pdf_proxy(scene=scene, source_x1=neighbor_si, target_x1=si, candidate=canonical.select, active=strategy_enabled & valid_canonical)
+            qi_y0 = dr.select(valid_canonical_proxy, qi_y0, 0.0)
 
-            M_total = M_current + M_neighbor
-            safe_M_total = dr.select(M_total > 0.0, M_total, 1.0)
+            # Compute pairwise MIS weights
+            mis_neighbor, mis_canonical_pair = pairwise_mis_weight(q0_y0, qi_y0, q0_yi, qi_yi, M0, Mi, S, strategy_enabled)
 
-            mis_current = M_current / safe_M_total
-            mis_neighbor = M_neighbor / safe_M_total
+            # Accumulate the canonical MIS weight
+            canonical_mis += mis_canonical_pair
 
-            current_strategy_data = (current_reservoir, mis_current, current_p_hat, mi.Float(1.0), valid_current)
-            new_strategy_data = (neighbor_reservoir, mis_neighbor, p_hat_spatial, J, valid_shift)
+            # Merge the neighboring reservoir into the accumulator
+            neighbor_data = (neighbor_reservoir, mis_neighbor, p_hat_spatial, J, valid_shift & valid_neighbor_proxy)
+            accumulator_data = binary_combine_reservoirs(sampler=sampler, current_reservoir_data=accumulator_data, new_reservoir_data=neighbor_data, active=active)
 
-            current_strategy_data = binary_combine_reservoirs(sampler=sampler, active=active, current_reservoir_data=current_strategy_data, new_reservoir_data=new_strategy_data)
             i += 1
 
-        return current_strategy_data[0]
+        # 6. Handle pixels without participating neighbors
+        canonical_mis = dr.select(S > 0.0, canonical_mis, 1.0)
+
+        # 7. Merge the canonical reservoir using its complete MIS weight
+        canonical_data = (canonical, canonical_mis, canonical_p_hat, mi.Float(1.0), valid_canonical)
+        accumulator_data = binary_combine_reservoirs(sampler=sampler, current_reservoir_data=accumulator_data, new_reservoir_data=canonical_data, active=active)
+
+        return accumulator_data[0]
 
     def evaluate_reservoir(self, scene: mi.Scene, sampler: mi.Sampler, ray: mi.RayDifferential3f, si: mi.SurfaceInteraction3f, reservoir: Reservoir, valid_ray: mi.Mask, direct_emission: mi.Spectrum) -> mi.Spectrum:
 

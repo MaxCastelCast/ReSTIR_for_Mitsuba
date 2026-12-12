@@ -11,19 +11,6 @@ SHIFT_MAPPING_DISTANCE_THRESHOLD = 0.1
 
 
 def mis_weight(*pdfs: mi.Float, selected_index: int = 0, power: int = 2, sample_counts: tuple | None = None) -> mi.Float:
-    """
-    Compute the generalized MIS power heuristic.
-
-    pdfs:
-        Proposal densities of all sampling strategies evaluated at the SAME candidate.
-
-    selected_index:
-        Index of the strategy whose MIS weight we want.
-
-    sample_counts:
-        Optional number of proposals associated with each strategy.
-        Defaults to one proposal per strategy.
-    """
 
     if len(pdfs) == 0:
         raise ValueError("At least one PDF is required.")
@@ -54,6 +41,34 @@ def mis_weight(*pdfs: mi.Float, selected_index: int = 0, power: int = 2, sample_
     weight = numerator / safe_denominator
 
     return dr.select((denominator > 0.0) & dr.isfinite(weight), weight, 0.0)
+
+
+def pairwise_mis_weight(q0_y0: mi.Float, qi_y0: mi.Float, q0_yi: mi.Float, qi_yi: mi.Float, M0: mi.Float, Mi: mi.Float, S: mi.Float, active: mi.Mask) -> tuple[mi.Float, mi.Float]:
+
+    # 1. Sanitize PDF proxies
+    q0_y0 = dr.select(dr.isfinite(q0_y0) & (q0_y0 > 0.0), q0_y0, 0.0)
+    qi_y0 = dr.select(dr.isfinite(qi_y0) & (qi_y0 > 0.0), qi_y0, 0.0)
+    q0_yi = dr.select(dr.isfinite(q0_yi) & (q0_yi > 0.0), q0_yi, 0.0)
+    qi_yi = dr.select(dr.isfinite(qi_yi) & (qi_yi > 0.0), qi_yi, 0.0)
+
+    # 2. Validate participating strategy
+    valid = active & (Mi > 0.0) & (S > 0.0)
+    safe_S = dr.select(valid, S, 1.0)
+
+    # 3. Compute neighboring MIS weight
+    denominator_neighbor = M0 * q0_yi + S * qi_yi
+    valid_neighbor = valid & (denominator_neighbor > 0.0) & dr.isfinite(denominator_neighbor)
+    safe_denominator_neighbor = dr.select(valid_neighbor, denominator_neighbor, 1.0)
+    mis_neighbor = dr.select(valid_neighbor, Mi * qi_yi / safe_denominator_neighbor, 0.0)
+
+    # 4. Compute canonical MIS contribution
+    denominator_canonical = M0 * q0_y0 + S * qi_y0
+    valid_canonical = valid & (denominator_canonical > 0.0) & dr.isfinite(denominator_canonical)
+    safe_denominator_canonical = dr.select(valid_canonical, denominator_canonical, 1.0)
+    mis_canonical = dr.select(valid_canonical, (Mi / safe_S) * M0 * q0_y0 / safe_denominator_canonical, 0.0)
+
+    return mis_neighbor, mis_canonical
+
 
 
 # The sample is an indexed vertex on a path
@@ -589,7 +604,7 @@ def eval_selected_neighbor(sampler: mi.Sampler,  film_width: int, film_height: i
 
     return neighbor_index, valid_neighbor
 
-def shift_mapping(scene: mi.Scene, source_x1: mi.SurfaceInteraction3f, target_x1: mi.SurfaceInteraction3f, temporal_reservoir: Reservoir, active: mi.Mask) -> tuple[mi.Float, mi.Float, mi.Float, mi.Mask]:
+def shift_mapping(scene: mi.Scene, source_x1: mi.SurfaceInteraction3f, target_x1: mi.SurfaceInteraction3f, temporal_reservoir: Reservoir, active: mi.Mask) -> tuple[mi.Float, mi.Float, mi.Float, mi.Float, mi.Mask]:
     bsdf_ctx = mi.BSDFContext()
     candidate = temporal_reservoir.select
     width = dr.width(target_x1.p)
@@ -637,12 +652,33 @@ def shift_mapping(scene: mi.Scene, source_x1: mi.SurfaceInteraction3f, target_x1
     p_hat_temporal = mi.luminance(mi.unpolarized_spectrum(target_spectrum), yk_previous.wavelengths, valid)
     valid &= dr.isfinite(p_hat_temporal) & (p_hat_temporal > 0.0)
 
+    # Evaluate the source connection PDF
+    source_delta = xk.p - xk_previous.p
+    source_dist2 = dr.squared_norm(source_delta)
+    valid_proxy = valid & (source_dist2 > 0.0) & dr.isfinite(source_dist2)
+    safe_source_dist2 = dr.select(valid_proxy, source_dist2, 1.0)
+    source_wo_world = source_delta * dr.rsqrt(safe_source_dist2)
+    source_wo_local = xk_previous.to_local(source_wo_world)
+    source_pdf = xk_previous.bsdf().pdf(bsdf_ctx, xk_previous, source_wo_local, valid_proxy)
+    valid_proxy &= (source_pdf > 0.0) & dr.isfinite(source_pdf)
+
+    # Verify source connection visibility
+    source_connection_ray = xk_previous.spawn_ray_to(xk.p)
+    valid_proxy &= ~scene.ray_test(source_connection_ray, active=valid_proxy)
+
+    # Compute the source PDF proxy in the target domain
+    valid_proxy &= (prefix_path_pdf_y > 0.0) & dr.isfinite(prefix_path_pdf_y)
+    safe_J = dr.select(valid_proxy, J, 1.0)
+    source_pdf_proxy = dr.select(valid_proxy, source_pdf / safe_J, 0.0)
+    valid_proxy &= dr.isfinite(source_pdf_proxy)
+    source_pdf_proxy = dr.select(valid_proxy, source_pdf_proxy, 0.0)
+
     # 8. Mask invalid outputs
     J = dr.select(valid, J, 0.0)
     p_hat_temporal = dr.select(valid, p_hat_temporal, 0.0)
     target_reconnection_pdf = dr.select(valid, target_reconnection_pdf, 0.0)
 
-    return J, p_hat_temporal, target_reconnection_pdf, valid
+    return J, p_hat_temporal, target_reconnection_pdf, source_pdf_proxy, valid
 
 
 @dr.syntax
@@ -873,37 +909,6 @@ def replay_path_to_reconnection(scene: mi.Scene, x1: mi.SurfaceInteraction3f, pa
 
 
 def reconnection_jacobian(source_vertex: mi.Point3f, target_vertex: mi.Point3f, reconnection_vertex: mi.Point3f, reconnection_normal: mi.Normal3f, active: mi.Mask) -> mi.Float:
-    """
-    Compute the forward Jacobian determinant of a reconnection shift.
-
-    Source connection:
-        x_{k-1} -> x_k
-
-    Shifted connection:
-        y_{k-1} -> x_k
-
-    The path suffix starting at x_k is preserved.
-
-    Args:
-        source_vertex:
-            Position of x_{k-1} in the source path.
-
-        target_vertex:
-            Position of y_{k-1} in the shifted path.
-
-        reconnection_vertex:
-            Position of x_k = y_k, the first preserved vertex.
-
-        reconnection_normal:
-            Surface normal at the reconnection vertex.
-
-        active:
-            Mask of active paths.
-
-    Returns:
-        Forward Jacobian determinant for the reconnection.
-        Returns 0 for geometrically degenerate configurations.
-    """
 
     # Vectors from x2 toward the source and target x1 vertices
     delta_source = source_vertex - reconnection_vertex
