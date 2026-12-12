@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 POSITION_THRESHOLD = 0.05
 NORMAL_THRESHOLD = 0.9
 MAX_PATH_LENGTH = 6
-
-SHIFT_MAPPING_DISTANCE_THRESHOLD = 0.05
+RECONNECTION_ELIGIBILITY_THRESHOLD = 0.05
+SHIFT_MAPPING_DISTANCE_THRESHOLD = 0.1
 
 
 def mis_weight(*pdfs: mi.Float, selected_index: int = 0, power: int = 2, sample_counts: tuple | None = None) -> mi.Float:
@@ -68,7 +68,9 @@ class Sample:
     # Information about the surface of the current vertex (gives information about the triangle mesh id, and the barycentric coordinates)
     surfaceInformation: mi.PreliminaryIntersection3f = field(default_factory=mi.PreliminaryIntersection3f)
 
-    # Lob information of the next vertices is omitted for now (we assume we can reconnect only with diffuse vertices)
+    # Surface interaction types for prefix vertices (reflective or transmissive), used to check if paths can be replayed
+    # One bit per prefix interaction: 0 = Reflection, 1 = Transmission
+    surfaceInteractionType: mi.UInt32 = field(default_factory=lambda: mi.UInt32(0))
 
     # The seed that generated that sample
     seed : mi.UInt32 = field(default_factory=lambda: mi.UInt32(0))
@@ -97,6 +99,7 @@ class Sample:
             outgoingDirection=dr.zeros(mi.Vector3f, width),
             incomingRadiance=dr.zeros(mi.Spectrum, width),
             surfaceInformation=dr.zeros(mi.PreliminaryIntersection3f, width),
+            surfaceInteractionType=dr.zeros(mi.UInt32, width),
             seed=dr.zeros(mi.UInt32, width),
             k=dr.zeros(mi.UInt32, width),
             J=dr.zeros(mi.Float, width),
@@ -165,67 +168,29 @@ def seed_pixel(pixel_index: mi.UInt32, frame_index: mi.UInt32) -> mi.UInt32:
     return seed
 
 
-def gather_sample(sample: Sample, index: mi.UInt32, active: mi.Mask) -> Sample:
-    return Sample(
-        outgoingDirection=dr.gather(mi.Vector3f, sample.outgoingDirection, index, active),
-        incomingRadiance=dr.gather(mi.Spectrum, sample.incomingRadiance, index, active),
-        surfaceInformation=dr.gather(mi.PreliminaryIntersection3f, sample.surfaceInformation, index, active),
-        seed=dr.gather(mi.UInt32, sample.seed, index, active),
-        k=dr.gather(mi.UInt32, sample.k, index, active),
-        J=dr.gather(mi.Float, sample.J, index, active),
-        pdf=dr.gather(mi.Float, sample.pdf, index, active),
-        nee_sample=dr.gather(mi.DirectionSample3f, sample.nee_sample, index, active),
-        nee_valid=dr.gather(mi.Bool, sample.nee_valid, index, active),
-        nee_emitter_weight=dr.gather(mi.Spectrum, sample.nee_emitter_weight, index, active)
-    )
+def has_diffuse_component(bsdf: mi.BSDF) -> mi.Mask:
+    return mi.has_flag(bsdf.flags(), mi.BSDFFlags.Diffuse)
 
-# Gathers the reservoirs associated with the indexes
-def gather_reservoir(r_set: Reservoir, index: mi.UInt32, active: mi.Mask) -> Reservoir:
-    sample_set = gather_sample(r_set.select, index, active)
-    w_sum_set = dr.gather(dtype=mi.Float, source=r_set.w_sum, index=index, active=active)
-    M_set = dr.gather(dtype=mi.Float, source=r_set.M, index=index, active=active)
-    W_set = dr.gather(dtype=mi.Float, source=r_set.W, index=index, active=active)
+# TODO : Rework the connection eligibility criteria to be more robust and handle more cases
 
-    return Reservoir(select=sample_set, w_sum=w_sum_set, W=W_set, M=M_set)
+def reconnection_eligible(previous_si: mi.SurfaceInteraction3f, current_si: mi.SurfaceInteraction3f, bs: mi.BSDFSample3f, active: mi.Mask) -> mi.Mask:
 
-
-def scatter_sample(target: Sample, source: Sample, index: mi.UInt32, active: mi.Mask):
-    dr.scatter(target.outgoingDirection, source.outgoingDirection, index, active=active)
-    dr.scatter(target.incomingRadiance, source.incomingRadiance, index, active=active)
-    dr.scatter(target.surfaceInformation, source.surfaceInformation, index, active=active)
-    dr.scatter(target.seed, source.seed, index, active=active)
-    dr.scatter(target.k, source.k, index, active=active)
-    dr.scatter(target.J, source.J, index, active=active)
-    dr.scatter(target.pdf, source.pdf, index, active=active)
-    dr.scatter(target.nee_sample, source.nee_sample, index, active)
-    dr.scatter(target.nee_emitter_weight, source.nee_emitter_weight, index, active)
-    dr.scatter(target.nee_valid, source.nee_valid, index, active=active)
-
-
-# Store resulting reservoir for next frame
-# dr.scatter() modifies its target in place
-def scatter_reservoir(previous: Reservoir, current: Reservoir, index: mi.UInt32, active: mi.Mask):
-    scatter_sample(previous.select, current.select, index, active)
-    dr.scatter(previous.w_sum, current.w_sum, index, active=active)
-    dr.scatter(previous.M, current.M, index, active=active)
-    dr.scatter(previous.W, current.W, index, active=active)
-
-def is_pure_diffuse(bsdf: mi.BSDF) -> mi.Mask:
-    flags = bsdf.flags()
-    has_diffuse = mi.has_flag(flags, mi.BSDFFlags.Diffuse)
-    has_glossy = mi.has_flag(flags, mi.BSDFFlags.Glossy)
-    has_delta = mi.has_flag(flags, mi.BSDFFlags.Delta)
-    has_null = mi.has_flag(flags, mi.BSDFFlags.Null)
-    return has_diffuse & ~has_glossy & ~has_delta & ~has_null
-
-def reconnection_eligible(previous_si: mi.SurfaceInteraction3f, current_si: mi.SurfaceInteraction3f, active: mi.Mask) -> mi.Mask:
+    #sampled_previous_diffuse = mi.has_flag(bs.sampled_type, mi.BSDFFlags.Diffuse)
     previous_bsdf = previous_si.bsdf()
     current_bsdf = current_si.bsdf()
-    previous_diffuse = is_pure_diffuse(previous_bsdf)
-    current_diffuse = is_pure_diffuse(current_bsdf)
+    previous_diffuse = has_diffuse_component(previous_bsdf)
+    current_diffuse = has_diffuse_component(current_bsdf)
     distance_squared = dr.squared_norm(current_si.p - previous_si.p)
     valid_distance = distance_squared > SHIFT_MAPPING_DISTANCE_THRESHOLD ** 2
-    return active & previous_si.is_valid() & current_si.is_valid() & previous_diffuse & current_diffuse & valid_distance
+
+    # Check if the PDF from previous_si to current_si is above the threshold and vice versa.
+    dir1 = dr.normalize(current_si.p - previous_si.p)
+    dir2 = -dir1
+    bsdf_pdf1 = previous_bsdf.pdf(mi.BSDFContext(), previous_si, previous_si.to_local(dir1), active)
+    bsdf_pdf2 = current_bsdf.pdf(mi.BSDFContext(), current_si, current_si.to_local(dir2), active)
+    valid_connection = (bsdf_pdf1 > RECONNECTION_ELIGIBILITY_THRESHOLD) & (bsdf_pdf2 > RECONNECTION_ELIGIBILITY_THRESHOLD)
+
+    return active & previous_si.is_valid() & current_si.is_valid() & previous_diffuse & current_diffuse & valid_distance & valid_connection #& sampled_previous_diffuse
 
 
 @dr.syntax
@@ -270,10 +235,11 @@ def trace_prefix_throughput(scene: mi.Scene, path_sampler: dr.llvm.ad.PCG32 | dr
     xk_delta = dr.zeros(mi.Bool, width)
 
     eligible = dr.zeros(mi.Mask, width)
+    surface_interaction_types = dr.zeros(mi.UInt32, width)
 
     # 3. Trace vertices until an eligible reconnection is found
     i = mi.UInt32(0)
-    while searching:
+    while searching & (i < MAX_PATH_LENGTH):
 
         # Candidate reconnection index
         candidate_k = i + 2
@@ -305,7 +271,6 @@ def trace_prefix_throughput(scene: mi.Scene, path_sampler: dr.llvm.ad.PCG32 | dr
 
         wo_nee = x_current.to_local(ds_nee.d)
         bsdf_val_nee, bsdf_pdf_nee = bsdf_xi.eval_pdf(bsdf_ctx, x_current, wo_nee, active_nee)
-        bsdf_val_nee = x_current.to_world_mueller(bsdf_val_nee, -wo_nee, x_current.wi)
 
         mis_nee = mis_weight(ds_nee.pdf, bsdf_pdf_nee, selected_index=0, power=2)
         mis_nee = dr.select(ds_nee.delta, 1.0, mis_nee)
@@ -321,9 +286,6 @@ def trace_prefix_throughput(scene: mi.Scene, path_sampler: dr.llvm.ad.PCG32 | dr
         # Check whether sampling succeeded
         valid_sample = trace & (bs.pdf > 0.0) & dr.isfinite(bs.pdf)
 
-        # Convert BSDF weight to world polarization basis
-        bsdf_weight = x_current.to_world_mueller(bsdf_weight, -bs.wo, x_current.wi)
-
         # Accumulate BSDF / PDF throughput
         prefix_throughput = dr.select(trace, dr.select(valid_sample, prefix_throughput * bsdf_weight, mi.Spectrum(0.0)), prefix_throughput)
 
@@ -337,7 +299,7 @@ def trace_prefix_throughput(scene: mi.Scene, path_sampler: dr.llvm.ad.PCG32 | dr
         valid_next = valid_sample & next_si.is_valid()
 
         # Test reconnection eligibility
-        eligible = reconnection_eligible(x_current, next_si, valid_next)
+        eligible = reconnection_eligible(x_current, next_si, bs, valid_next)
 
         # Save the first eligible reconnection
         selected_k = dr.select(eligible, candidate_k, selected_k)
@@ -351,6 +313,18 @@ def trace_prefix_throughput(scene: mi.Scene, path_sampler: dr.llvm.ad.PCG32 | dr
 
         # Continue searching only for unfinished lanes
         continue_path = valid_next & ~eligible
+
+        # Record whether the sampled event is transmissive
+        sampled_transmission = mi.has_flag(bs.sampled_type, mi.BSDFFlags.Transmission)
+
+        # Only record interactions that will be randomly replayed
+        record_event = continue_path & (i < 32)
+
+        # Encode the interaction in the corresponding bit
+        interaction_bit = mi.UInt32(sampled_transmission) << (i & 31)
+
+        # Update the stored sequence
+        surface_interaction_types |= dr.select(record_event, interaction_bit, mi.UInt32(0))
 
         # Store BSDF sampling information for MIS at the next prefix vertex
         previous_si = dr.select(continue_path, x_current, previous_si)
@@ -369,7 +343,7 @@ def trace_prefix_throughput(scene: mi.Scene, path_sampler: dr.llvm.ad.PCG32 | dr
     prefix_throughput = dr.select(found_reconnection, prefix_throughput, mi.Spectrum(0.0))
     xk_pdf = dr.select(found_reconnection, xk_pdf, 0.0)
 
-    return prefix_throughput, xk_pdf, ray_to_xk, prefix_radiance, xk_previous, xk_delta, selected_k, found_reconnection
+    return prefix_throughput, xk_pdf, ray_to_xk, prefix_radiance, xk_previous, xk_delta, selected_k, found_reconnection, surface_interaction_types
 
 
 @dr.syntax
@@ -405,7 +379,6 @@ def trace_postfix_radiance(scene: mi.Scene, xk: mi.SurfaceInteraction3f, ray_xk:
 
             wo_nee = si.to_local(ds_nee.d)
             bsdf_val_nee, bsdf_pdf_nee = bsdf.eval_pdf(bsdf_ctx, si, wo_nee, active_nee)
-            bsdf_val_nee = si.to_world_mueller(bsdf_val_nee, -wo_nee, si.wi)
 
             mis_nee = mis_weight(ds_nee.pdf, bsdf_pdf_nee, selected_index=0, power=2)
             mis_nee = dr.select(ds_nee.delta, 1.0, mis_nee)
@@ -421,7 +394,6 @@ def trace_postfix_radiance(scene: mi.Scene, xk: mi.SurfaceInteraction3f, ray_xk:
         valid_sample = trace & (bs.pdf > 0.0) & dr.isfinite(bs.pdf)
 
         eta = dr.select(valid_sample, eta * bs.eta, eta)
-        bsdf_weight = si.to_world_mueller(bsdf_weight, -bs.wo, si.wi)
 
         update_throughput = trace & (depth > 0)
         current_throughput_val = dr.select(valid_sample, throughput * bsdf_weight, mi.Spectrum(0.0))
@@ -526,7 +498,6 @@ def eval_xk_contribution(xk: mi.SurfaceInteraction3f, candidate: Sample, bsdf_ct
     # 2. Evaluate the BSDF-sampled suffix contribution
     wo_local = xk.to_local(candidate.outgoingDirection)
     bsdf_val, bsdf_pdf = bsdf_xk.eval_pdf(bsdf_ctx, xk, wo_local, active)
-    bsdf_val = xk.to_world_mueller(bsdf_val, -wo_local, xk.wi)
     valid_bsdf = active & (bsdf_pdf > 0.0) & dr.isfinite(bsdf_pdf)
     safe_pdf = dr.select(valid_bsdf, bsdf_pdf, 1.0)
     bsdf_weight = dr.select(valid_bsdf, bsdf_val / safe_pdf, mi.Spectrum(0.0))
@@ -540,7 +511,6 @@ def eval_xk_contribution(xk: mi.SurfaceInteraction3f, candidate: Sample, bsdf_ct
     # 4. Evaluate the BSDF toward the sampled emitter
     wo_nee = xk.to_local(ds_nee.d)
     bsdf_val_nee, bsdf_pdf_nee = bsdf_xk.eval_pdf(bsdf_ctx, xk, wo_nee, active_nee)
-    bsdf_val_nee = xk.to_world_mueller(bsdf_val_nee, -wo_nee, xk.wi)
 
     # 5. Compute the NEE MIS weight
     mis_nee = mis_weight(ds_nee.pdf, bsdf_pdf_nee, selected_index=0, power=2)
@@ -849,10 +819,15 @@ def replay_path_to_reconnection(scene: mi.Scene, x1: mi.SurfaceInteraction3f, pa
         sample1 = path_sampler.next_float(mi.Float, trace)
         sample2 = mi.Point2f(path_sampler.next_float(mi.Float, trace), path_sampler.next_float(mi.Float, trace))
         bs, bsdf_weight= bsdf.sample(bsdf_ctx, current_si, sample1, sample2, trace)
-        bsdf_weight = current_si.to_world_mueller(bsdf_weight, -bs.wo, current_si.wi)
+
+        # Check the BSDF event 
+        expected_transmission = ((candidate.surfaceInteractionType >> (i & 31)) & mi.UInt32(1)) != 0
+        sampled_transmission = mi.has_flag(bs.sampled_type, mi.BSDFFlags.Transmission)
+        # Check for compatibility between the expected and sampled events
+        compatible_interaction = (expected_transmission == sampled_transmission)
 
         # Trace the next ray
-        valid_sample = trace & (bs.pdf > 0.0) & dr.isfinite(bs.pdf)
+        valid_sample = trace & (bs.pdf > 0.0) & dr.isfinite(bs.pdf) & compatible_interaction
         next_ray = current_si.spawn_ray(current_si.to_world(bs.wo))
         next_si = scene.ray_intersect(next_ray, ray_flags=mi.RayFlags.All, coherent=False, active=valid_sample)
         valid_step = valid_sample & next_si.is_valid()
@@ -1063,69 +1038,50 @@ def binary_combine_reservoirs(sampler: mi.Sampler, current_reservoir_data: tuple
 
 
 def reconstruct_reconnection_vertex(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, candidate: Sample, active: mi.Mask) -> tuple[mi.SurfaceInteraction3f, mi.Mask]:
+
+    # 1. Retrieve stored preliminary intersection
     pi = candidate.surfaceInformation
     valid = active & current_si.is_valid() & pi.is_valid()
 
-    # Allocate reconstructed positions
-    width = dr.width(pi.prim_index)
+    # 2. Identify valid triangle meshes
+    valid &= pi.shape.is_mesh()
+    mesh_ptr = mi.MeshPtr(pi.shape)
 
-    xk_pos = dr.zeros(mi.Point3f, width)
-
-    found = dr.zeros(mi.Bool, width)
-
-    # Stored barycentric coordinates
+    # 3. Retrieve stored barycentric coordinates
     b1 = pi.prim_uv.x
     b2 = pi.prim_uv.y
     b0 = 1.0 - b1 - b2
 
-    # Process each concrete mesh
-    for shape in scene.shapes():
+    # 4. Fetch triangle vertex indices
+    indices = mesh_ptr.face_indices(pi.prim_index, valid)
 
-        if not isinstance(shape, mi.Mesh):
-            continue
+    # 5. Fetch triangle vertex positions
+    v0 = mesh_ptr.vertex_position(indices[0], valid)
+    v1 = mesh_ptr.vertex_position(indices[1], valid)
+    v2 = mesh_ptr.vertex_position(indices[2], valid)
 
-        # Convert concrete mesh to a vectorized shape pointer
-        mesh_ptr = mi.ShapePtr(shape)
+    # 6. Reconstruct world-space position
+    xk_pos = b0 * v0 + b1 * v1 + b2 * v2
 
-        # Identify lanes belonging to this mesh
-        matching = valid & (pi.shape == mesh_ptr)
-
-        # Fetch triangle vertex indices
-        indices = shape.face_indices(pi.prim_index, matching)
-
-        # Fetch triangle vertex positions
-        v0 = shape.vertex_position(indices[0], matching)
-        v1 = shape.vertex_position(indices[1], matching)
-        v2 = shape.vertex_position(indices[2], matching)
-
-        # Reconstruct position using barycentric coordinates
-        position = b0 * v0 + b1 * v1 + b2 * v2
-
-        # Update only lanes belonging to this mesh
-        xk_pos = dr.select(matching, position, xk_pos)
-
-        found |= matching
-
-    valid &= found
-
-    # Direction from current vertex to reconnection vertex
+    # 7. Compute direction from current vertex to reconnection vertex
     delta = xk_pos - current_si.p
     dist2 = dr.squared_norm(delta)
 
-    valid &= dist2 > 0.0
+    valid &= (dist2 > 0.0) & dr.isfinite(dist2)
     safe_dist2 = dr.select(valid, dist2, 1.0)
 
     direction = delta * dr.rsqrt(safe_dist2)
 
-    # Construct receiving ray
+    # 8. Construct receiving ray
     ray_to_xk = current_si.spawn_ray(direction)
 
-    # Adapt stored preliminary intersection to receiving ray
+    # 9. Adapt stored preliminary intersection to receiving ray
     reconstructed_pi = mi.PreliminaryIntersection3f(pi)
-
     reconstructed_pi.t = dr.dot(xk_pos - ray_to_xk.o, ray_to_xk.d)
 
-    # Reconstruct surface interaction
+    valid &= (reconstructed_pi.t > 0.0) & dr.isfinite(reconstructed_pi.t)
+
+    # 10. Reconstruct surface interaction
     xk = reconstructed_pi.compute_surface_interaction(ray=ray_to_xk, ray_flags=mi.RayFlags.All, active=valid)
 
     valid &= xk.is_valid()

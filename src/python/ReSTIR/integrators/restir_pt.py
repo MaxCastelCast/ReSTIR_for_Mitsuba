@@ -9,8 +9,8 @@ POSITION_THRESHOLD = 0.05
 NORMAL_THRESHOLD = 0.9
 
 SPATIAL_NEIGHBOR_COUNT = 3
-SPATIAL_NEIGHBOR_RADIUS = 5
-TEMPORAL_M_CAP = 20
+SPATIAL_NEIGHBOR_RADIUS = 10
+TEMPORAL_M_CAP = 100
 
 IS_TEMPORAL_ACTIVE = True
 
@@ -199,7 +199,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
                 
 
                 # Store resulting reservoir for next frame
-                scatter_reservoir(self.currentGrid, temporal_reservoir, pixel_index, valid_ray)
+                dr.scatter(self.currentGrid, temporal_reservoir, pixel_index, valid_ray)
 
                 sampler.schedule_state()
                 dr.eval(self.currentGrid, self.current_x1)
@@ -262,7 +262,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             path_sampler = create_path_sampler(path_seed, width)
 
             # Trace prefix from x1 to x(k-1), then sample the ray toward xk
-            prefix_throughput, incoming_xk_pdf, ray_to_xk, prefix_radiance, xk_previous, xk_previous_delta, selected_k, valid_prefix = trace_prefix_throughput(scene=scene, path_sampler=path_sampler, nee_sampler=sampler, active=valid_ray, x1=x1, ray_x0=ray)
+            prefix_throughput, incoming_xk_pdf, ray_to_xk, prefix_radiance, xk_previous, xk_previous_delta, selected_k, valid_prefix, surface_interaction_types = trace_prefix_throughput(scene=scene, path_sampler=path_sampler, nee_sampler=sampler, active=valid_ray, x1=x1, ray_x0=ray)
 
             # Accumulate prefix emission (average across initial paths)
             short_path_radiance += prefix_radiance / self.initial_path_count
@@ -299,16 +299,12 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
             bsdf_val, bsdf_pdf = bsdf_xk.eval_pdf(bsdf_ctx, xk, wo_local, valid_xk)
             bsdf_val = xk.to_world_mueller(bsdf_val, -wo_local, xk.wi)
 
-            # Compute BSDF sampling weight at xk
-            safe_pdf = dr.select(bsdf_pdf > 0.0, bsdf_pdf, 1.0)
-            bsdf_weight = dr.select(bsdf_pdf > 0.0, bsdf_val / safe_pdf, mi.Spectrum(0.0))
-
             # Evaluate the NEE at xk 
             xk_nee, emitter_weight = scene.sample_emitter_direction(xk, sampler.next_2d(valid_xk), True, valid_xk)
             active_nee = valid_xk & (xk_nee.pdf > 0.0) & dr.isfinite(xk_nee.pdf)
 
             # Construct ReSTIR PT candidate
-            candidate = Sample(outgoingDirection=outgoing_direction, incomingRadiance=incoming_radiance, surfaceInformation=preliminary_xk, seed=path_seed, k=mi.UInt32(selected_k), J=mi.Float(1.0), pdf=incoming_xk_pdf, nee_sample=xk_nee, nee_valid=active_nee, nee_emitter_weight=emitter_weight)
+            candidate = Sample(outgoingDirection=outgoing_direction, incomingRadiance=incoming_radiance, surfaceInformation=preliminary_xk, surfaceInteractionType=surface_interaction_types, seed=path_seed, k=mi.UInt32(selected_k), J=mi.Float(1.0), pdf=incoming_xk_pdf, nee_sample=xk_nee, nee_valid=active_nee, nee_emitter_weight=emitter_weight)
 
             # Compute full importance-sampled candidate contribution
             xk_contribution = eval_xk_contribution(xk, candidate, bsdf_ctx, valid_xk)
@@ -343,7 +339,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         previous_index, valid_reprojection = eval_previous_index(si, self.previous_world_to_sample, film_width, film_height, active)
 
         # Gather previous-frame reservoir
-        previous_reservoir = gather_reservoir(self.previousGrid, previous_index, valid_reprojection)
+        previous_reservoir = dr.gather(Reservoir, self.previousGrid, previous_index, active=valid_reprojection)
 
         # Apply M-cap to avoid historical sample dominance
         apply_M_cap(previous_reservoir=previous_reservoir, m_cap=TEMPORAL_M_CAP)
@@ -374,8 +370,10 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         temporal_sample_pdf = dr.select(valid_temporal_pdf, temporal_sample_pdf, 0.0)
 
         # Compute the MIS weights
-        mis_initial = mis_weight(initial_sample_pdf, proxy_temporal_sample_pdf, selected_index=0, power=1)
-        mis_temporal = mis_weight(temporal_sample_pdf, proxy_initial_sample_pdf, selected_index=0, power=1)
+        M_initial = initial_reservoir.M
+        M_temporal = previous_reservoir.M
+        mis_initial = mis_weight(initial_sample_pdf, proxy_temporal_sample_pdf, selected_index=0, power=1,  sample_counts=(M_initial, M_temporal))
+        mis_temporal = mis_weight(temporal_sample_pdf, proxy_initial_sample_pdf, selected_index=0, power=1, sample_counts=(M_temporal, M_initial))
 
         # Add the new jacobian for the shift mapping in the temporal sample
         previous_reservoir.select.J = J
@@ -417,7 +415,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         while i < SPATIAL_NEIGHBOR_COUNT:
 
             neighbor_index, valid_neighbor = eval_selected_neighbor(sampler, film_width, film_height, pixel_index, SPATIAL_NEIGHBOR_RADIUS, active)
-            neighbor_reservoir = gather_reservoir(initial_reservoir, neighbor_index, valid_neighbor)
+            neighbor_reservoir = dr.gather(Reservoir, initial_reservoir, neighbor_index, valid_neighbor)
             neighbor_si = dr.gather(mi.SurfaceInteraction3f, self.current_x1, neighbor_index, valid_neighbor)
 
             # Primary-surface compatibility
