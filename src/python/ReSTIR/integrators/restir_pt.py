@@ -50,12 +50,7 @@ class Restir_PT_Integrator(mi.ad.integrators.common.ADIntegrator):
         self.previous_world_to_sample = compute_world_to_sample(sensor)
         dr.eval(self.previous_world_to_sample)
 
-    def sample_rays(
-            self,
-            scene: mi.Scene,
-            sensor: mi.Sensor,
-            sampler: mi.Sampler,
-        ) -> Tuple[mi.RayDifferential3f, mi.Spectrum, mi.Vector2f, mi.Float]:
+    def sample_rays(self, scene: mi.Scene, sensor: mi.Sensor, sampler: mi.Sampler) -> Tuple[mi.RayDifferential3f, mi.Spectrum, mi.Vector2f, mi.Float]:
             """
             Sample a 2D grid of primary rays for a given sensor
     

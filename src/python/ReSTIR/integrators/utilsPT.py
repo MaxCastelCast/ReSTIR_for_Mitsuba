@@ -549,10 +549,6 @@ def eval_previous_index(si: mi.SurfaceInteraction3f, previous_world_to_sample: m
     valid = active & (projected_position.w > 0.0) & dr.isfinite(projected_position.w)
     safe_w = dr.select(valid, projected_position.w, 1.0)
 
-    # Sensor could successfully connect to this point
-    valid = active & (projected_position.w > 0.0) & dr.isfinite(projected_position.w)
-    safe_w = dr.select(valid, projected_position.w, 1.0)
-
     # film coordinates
     u = projected_position.x / safe_w
     v = projected_position.y / safe_w

@@ -84,11 +84,11 @@ class Reservoir:
     # Adding a sample to the reservoir
     def add_sample(self, sample: Sample, reservoir_weight: mi.Float, rnd1D: mi.Float, active: mi.Mask):
 
+        # Increment the Sample number counter for all valid lanes
+        self.M = dr.select(active, self.M + 1, self.M)
+
         # Get the mask for currently active Jit lanes with valid weights
         active_path = active & (reservoir_weight > 0)
-
-        # Increment the Sample number counter for all valid lanes
-        self.M = dr.select(active_path, self.M + 1, self.M)
 
         # Update the total weight of all valid Samples seen so far
         self.w_sum = dr.select(active_path, self.w_sum + reservoir_weight, self.w_sum)
@@ -98,6 +98,8 @@ class Reservoir:
 
         # Replace the selected Sample with the new Sample
         self.select = dr.select(replace, sample, self.select)
+
+        return replace
 
     # TODO : Modify finalize to make it compatible with biased and unbiased ReSTIR GI
     # Final computation of the reservoir, must be called before merging reservoirs or getting the selected and W arguments
@@ -191,45 +193,43 @@ def combine_reservoirs(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, bsd
 
     return s
 
-def gather_sample(sample: Sample, index: mi.UInt32, active: mi.Mask) -> Sample:
-    return Sample(
-        x1=dr.gather(mi.Point3f, sample.x1, index, active),
-        x1_n=dr.gather(mi.Normal3f, sample.x1_n, index, active),
-        x1_si=dr.gather(mi.SurfaceInteraction3f, sample.x1_si, index, active),
-        x2=dr.gather(mi.Point3f, sample.x2, index, active),
-        x2_n=dr.gather(mi.Normal3f, sample.x2_n, index, active),
-        pdf=dr.gather(mi.Float, sample.pdf, index, active),
-        radiance=dr.gather(mi.Spectrum, sample.radiance, index, active),
-    )
 
-# Gathers the reservoirs associated with the indexes
-def gather_reservoir(r_set: Reservoir, index: mi.UInt32, active: mi.Mask) -> Reservoir:
-    sample_set = gather_sample(r_set.select, index, active)
-    w_sum_set = dr.gather(dtype=mi.Float, source=r_set.w_sum, index=index, active=active)
-    M_set = dr.gather(dtype=mi.Float, source=r_set.M, index=index, active=active)
-    W_set = dr.gather(dtype=mi.Float, source=r_set.W, index=index, active=active)
+def accumulate_reservoir(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, bsdf: mi.BSDF, bsdf_ctx: mi.BSDFContext, sampler: mi.Sampler, accumulator: Reservoir, incoming: Reservoir, M_total: mi.Float, selected_p_hat: mi.Float, is_spacial_sampling: bool, active: mi.Mask) -> tuple[Reservoir, mi.Float, mi.Float]:
 
-    return Reservoir(select=sample_set, w_sum=w_sum_set, W=W_set, M=M_set)
+    # 1. Validate incoming reservoir
+    active_r = active & (incoming.M > 0.0)
 
+    # 2. Evaluate target function in current domain
+    p_hat = eval_p_hat(scene, current_si, incoming.select, bsdf, bsdf_ctx, sampler, active_r)
 
-def scatter_sample(target: Sample, source: Sample, index: mi.UInt32, active: mi.Mask):
-    dr.scatter(target.x1, source.x1, index, active=active)
-    dr.scatter(target.x1_n, source.x1_n, index, active=active)
-    dr.scatter(target.x1_si, source.x1_si, index, active)
-    dr.scatter(target.x2, source.x2, index, active=active)
-    dr.scatter(target.x2_n, source.x2_n, index, active=active)
-    dr.scatter(target.pdf, source.pdf, index, active=active)
-    dr.scatter(target.radiance, source.radiance, index, active=active)
+    # 3. Compute the target used for resampling
+    shifted_p_hat = p_hat
 
+    if is_spacial_sampling:
 
-# Store resulting reservoir for next frame
-# dr.scatter() modifies its target in place
-def scatter_reservoir(previous: Reservoir, current: Reservoir, index: mi.UInt32, active: mi.Mask):
+        J = reconnection_jacobian(incoming.select.x1, current_si.p, incoming.select.x2, incoming.select.x2_n, active_r)
 
-    scatter_sample(previous.select, current.select, index, active)
-    dr.scatter(previous.w_sum, current.w_sum, index, active=active)
-    dr.scatter(previous.M, current.M, index, active=active)
-    dr.scatter(previous.W, current.W, index, active=active)
+        valid_J = active_r & (J > 0.0) & dr.isfinite(J)
+
+        shadow_ray = current_si.spawn_ray_to(incoming.select.x2)
+
+        occluded = scene.ray_test(shadow_ray, valid_J)
+
+        shifted_p_hat = dr.select(valid_J & ~occluded, p_hat * J, 0.0)
+
+    # 4. Compute resampling weight
+    reservoir_weight = shifted_p_hat * incoming.W * incoming.M
+
+    # 5. Accumulate reservoir
+    replace = accumulator.add_sample(sample=incoming.select, reservoir_weight=reservoir_weight, rnd1D=sampler.next_1d(active_r), active=active_r)
+
+    # 6. Preserve the unshifted target function
+    selected_p_hat = dr.select(replace, p_hat, selected_p_hat)
+
+    # 7. Accumulate represented proposals
+    M_total += dr.select(active_r, incoming.M, 0.0)
+
+    return accumulator, M_total, selected_p_hat
 
 
 """
@@ -294,26 +294,27 @@ def eval_p_hat(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, candidate: 
 
 
 # Get the indexes of the previous frame reservoirs that correspond to the current frame pixels
-def eval_previous_index(si: mi.SurfaceInteraction3f, previous_sensor: mi.Sensor, current_sensor: mi.Sensor, sampler: mi.Sampler,  film_width: int, film_height: int, pixel_index: mi.UInt32, active: mi.Mask) -> tuple[mi.UInt32, mi.Bool]:
+def eval_previous_index(si: mi.SurfaceInteraction3f, previous_world_to_sample: mi.Matrix4f, film_width: int, film_height: int, active: mi.Mask) -> tuple[mi.UInt32, mi.Mask]:
 
-    # Current world-space surface point -> previous sensor
-    ds, _ = previous_sensor.sample_direction(si, sampler.next_2d(active), active)
-
-    # Sensor could successfully connect to this point
-    valid = active & (ds.pdf > 0)
+    world_position = mi.Vector4f(si.p.x, si.p.y, si.p.z, 1.0)
+    projected_position = previous_world_to_sample @ world_position
+    valid = active & (projected_position.w > 0.0) & dr.isfinite(projected_position.w)
+    safe_w = dr.select(valid, projected_position.w, 1.0)
 
     # film coordinates
-    x = ds.uv.x
-    y = ds.uv.y
+    u = projected_position.x / safe_w
+    v = projected_position.y / safe_w
+    z = projected_position.z / safe_w
 
     # Reprojection must fall inside the image
-    valid &= ((x >= 0.0) & (x < film_width) & (y >= 0.0) & (y < film_height))
+    valid &= dr.isfinite(u) & dr.isfinite(v) & dr.isfinite(z)
+    valid &= (u >= 0.0) & (u < 1.0) & (v >= 0.0) & (v < 1.0)
+    valid &= (z >= 0.0) & (z <= 1.0)
 
-     # film coordinates -> discrete pixel
-    previous_x = mi.UInt32(dr.clamp(x, 0, film_width - 1))
-    previous_y = mi.UInt32(dr.clamp(y, 0, film_height - 1))
+    # film coordinates -> discrete pixel
+    previous_x = mi.UInt32(dr.floor(u * film_width))
+    previous_y = mi.UInt32(dr.floor(v * film_height))
 
-    # 2D pixel -> collumn-major reservoir index
     previous_index = previous_x + previous_y * film_width
 
     return previous_index, valid
@@ -359,10 +360,20 @@ def eval_selected_neighbor(sampler: mi.Sampler,  film_width: int, film_height: i
 # Check if we can reuse a candidate from a previous sample space in the current sample space
 # Must be applied on the initaial vertice of a path x1
 def validate_surface_similarity(current_position: mi.Point3f, current_normal: mi.Normal3f, candidate_position: mi.Point3f, candidate_normal: mi.Normal3f, active: mi.Mask) -> mi.Mask:
-    position_error = dr.norm(candidate_position - current_position)
-    normal_similarity = dr.dot( dr.normalize(candidate_normal), dr.normalize(current_normal),)
 
-    return (active & (position_error < POSITION_THRESHOLD) & (normal_similarity > NORMAL_THRESHOLD))
+    position_error_squared = dr.squared_norm(candidate_position - current_position)
+    normal_similarity = dr.dot(candidate_normal, current_normal)
+
+    return active & (position_error_squared < POSITION_THRESHOLD ** 2) & (normal_similarity > NORMAL_THRESHOLD)
+
+
+
+def compute_world_to_sample(sensor: mi.Sensor) -> mi.Matrix4f:
+
+    world_to_camera = sensor.world_transform().inverse()
+    camera_to_sample = sensor.projection_transform()
+    return camera_to_sample.matrix @ world_to_camera.matrix
+
 
 
 def reconnection_jacobian(source_x1: mi.Point3f, target_x1: mi.Point3f, x2: mi.Point3f, n2: mi.Normal3f, active: mi.Mask) -> mi.Float:
@@ -399,7 +410,7 @@ def reconnection_jacobian(source_x1: mi.Point3f, target_x1: mi.Point3f, x2: mi.P
 
     return dr.select(valid, J, 0.0)
 
-
+@dr.syntax
 def trace_radiance_from_x2(scene: mi.Scene, x2: mi.SurfaceInteraction3f, ray_x2: mi.RayDifferential3f, sampler: mi.Sampler, first_random: mi.Vector3f, active: mi.Mask, max_depth: int = 2) -> mi.Spectrum:
 
     # Intitialize accumulated radiance and throughput
@@ -411,69 +422,74 @@ def trace_radiance_from_x2(scene: mi.Scene, x2: mi.SurfaceInteraction3f, ray_x2:
     active_path = active & x2.is_valid()
     bsdf_ctx = mi.BSDFContext()
 
-    for depth in range(max_depth):
+    depth = mi.UInt32(0)
 
-        ## 1. BSDF-path emitter hit ##
+    while dr.hint((depth < max_depth) & active_path, mode="symbolic"):
 
-        # Current BSDF at this path vertex
+        # 2. Retrieve current BSDF
         bsdf = si.bsdf(ray)
 
-        # Determine emitter radiance at current si
-        emitter = si.emitter(scene, active_path)
-        Le = emitter.eval(si, active_path)
+        # 3. Next event estimation
+        active_nee = active_path & mi.has_flag(bsdf.flags(), mi.BSDFFlags.Smooth)
 
-        # Determine the jit lines that have landed on an emitter
-        hit_emitter = (active_path & dr.any(Le != 0, axis=0))
+        ds_nee, emitter_weight = scene.sample_emitter_direction(si, sampler.next_2d(active_nee), True, active_nee)
 
-        # Terminate once an emitter is reached
-        active_path &= ~hit_emitter
+        active_nee &= (ds_nee.pdf > 0.0) & dr.isfinite(ds_nee.pdf)
 
-        ## 2. Next event estimation ##
-
-        # Sample a point/direction on a light and determine the ones with positive pdf
-        ds_nee, emitter_weight = scene.sample_emitter_direction(si, sampler.next_2d(active_path), True, active_path)
-        active_nee = (active_path & (ds_nee.pdf > 0.0))
-
-        # Direction toward sampled light in local coordinates, for BSDF computations
         wo_nee = si.to_local(ds_nee.d)
 
-        # Evaluate BSDF for that sampled direction
         bsdf_val_nee, bsdf_pdf_nee = bsdf.eval_pdf(bsdf_ctx, si, wo_nee, active_nee)
+
         bsdf_val_nee = si.to_world_mueller(bsdf_val_nee, -wo_nee, si.wi)
 
-        # If the light sample is delta, BSDF sampling cannot produce
-        # the same point/direction in the usual continuous sense.
-        mis_w = mis_weight(ds_nee.pdf, bsdf_pdf_nee, 1.0, 1.0)
-        mis_nee = dr.select(ds_nee.delta, 1.0, mis_w)
+        mis_nee = mis_weight(ds_nee.pdf, bsdf_pdf_nee, 1.0, 1.0)
+        mis_nee = dr.select(ds_nee.delta, 1.0, mis_nee)
 
-        # emitter_weight
         nee_contribution = throughput * bsdf_val_nee * emitter_weight * mis_nee
 
+        L += dr.select(active_nee, nee_contribution, mi.Spectrum(0.0))
 
-        L += dr.select(active_nee, nee_contribution, 0.0)
+        # 4. BSDF sampling
+        is_first_vertex = depth == 0
 
-        ## 3. BSDF continuation : find next intersection point ##
-        if depth == 0:
-            # Trace from x2 toward a new point x3
-            sample1 = first_random.x
-            sample2 = mi.Point2f(first_random.y, first_random.z)
-        else:
-            # Samples occuring after x2
-            sample1 = sampler.next_1d(active_path)
-            sample2 = sampler.next_2d(active_path)
+        sample1 = dr.select(is_first_vertex, first_random.x, sampler.next_1d(active_path & ~is_first_vertex))
+        sample2 = dr.select(is_first_vertex, mi.Point2f(first_random.y, first_random.z), sampler.next_2d(active_path & ~is_first_vertex))
 
         bs, bsdf_weight = bsdf.sample(bsdf_ctx, si, sample1, sample2, active_path)
-        active_bsdf = (active_path & (bs.pdf > 0.0))
+
+        valid_sample = active_path & (bs.pdf > 0.0) & dr.isfinite(bs.pdf)
+
         bsdf_weight = si.to_world_mueller(bsdf_weight, -bs.wo, si.wi)
 
-        throughput *= bsdf_weight
+        throughput = dr.select(valid_sample, throughput * bsdf_weight, mi.Spectrum(0.0))
 
-        # Continue path
-        wo_world = si.to_world(bs.wo)
-        ray = si.spawn_ray(wo_world)
+        # 5. Trace next intersection
+        next_ray = si.spawn_ray(si.to_world(bs.wo))
 
-        si = scene.ray_intersect(ray, ray_flags=mi.RayFlags.All, coherent=False, active=active_bsdf)
+        next_si = scene.ray_intersect(next_ray, ray_flags=mi.RayFlags.All, coherent=False, active=valid_sample)
 
-        active_path = (active_bsdf & si.is_valid())
+        # 6. Evaluate BSDF-sampled emitter contribution
+        emitter = next_si.emitter(scene, valid_sample)
+        Le = emitter.eval(next_si, valid_sample)
+
+        ds_bsdf = mi.DirectionSample3f(scene, next_si, si)
+        emitter_pdf = scene.pdf_emitter_direction(si, ds_bsdf, active=valid_sample)
+
+        sampled_delta = mi.has_flag(bs.sampled_type, mi.BSDFFlags.Delta)
+
+        mis_bsdf = mis_weight(bs.pdf, emitter_pdf, 1.0, 1.0)
+        mis_bsdf = dr.select(sampled_delta, 1.0, mis_bsdf)
+
+        emission_contribution = throughput * Le * mis_bsdf
+
+        L += dr.select(valid_sample, emission_contribution, mi.Spectrum(0.0))
+
+        # 7. Continue path
+        active_path = valid_sample & next_si.is_valid()
+
+        si = next_si
+        ray = next_ray
+
+        depth += 1
 
     return L
