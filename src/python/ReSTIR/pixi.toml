@@ -28,9 +28,30 @@ test-nanogui = "python -c \"import nanogui as ng; from nanogui.interop import Fr
 
 # Launch the ReSTIR viewer using CUDA
 [tasks.viewer-cuda]
-cmd = "bash -c 'python -u -m viewer --variant cuda_ad_rgb'"
+cmd = """
+bash -c '
+    if ! command -v glxinfo >/dev/null 2>&1; then
+        echo "Error: glxinfo is required for GPU detection."
+        echo "Install it using: sudo apt install mesa-utils"
+        exit 1
+    fi
+
+    if glxinfo -B 2>/dev/null | grep -qi "OpenGL renderer string:.*NVIDIA"; then
+        echo "Using default NVIDIA GPU configuration"
+    elif __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia glxinfo -B 2>/dev/null | grep -qi "OpenGL renderer string:.*NVIDIA"; then
+        echo "Enabling NVIDIA PRIME Render Offload"
+        export __NV_PRIME_RENDER_OFFLOAD=1
+        export __GLX_VENDOR_LIBRARY_NAME=nvidia
+    else
+        echo "Error: No compatible NVIDIA OpenGL renderer detected"
+        exit 1
+    fi
+
+    exec python -u -m viewer --variant cuda_ad_rgb
+'
+"""
 cwd = "integrators"
-env = { __NV_PRIME_RENDER_OFFLOAD = "1", __GLX_VENDOR_LIBRARY_NAME = "nvidia", RESTIR_DEBUG = "1" }
+env = { RESTIR_DEBUG = "1" }
 
 # Launch the ReSTIR viewer using LLVM (CPU)
 [tasks.viewer-llvm]

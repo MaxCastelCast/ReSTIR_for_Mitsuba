@@ -47,12 +47,20 @@ class Restir_Gi_Integrator(mi.ad.integrators.common.ADIntegrator):
         self.previous_camera = mi.load_dict({
             "type": "perspective",
             "to_world": to_world,
+
+            # Preserve the original projection parameters
+            "fov": float(dr.slice(mi.traverse(sensor)["x_fov"], 0)),
+            "fov_axis": "x",
+            "near_clip": sensor.near_clip(),
+            "far_clip": sensor.far_clip(),
+
             "film": {
                 "type": "hdrfilm",
                 "width": int(film_size[0]),
                 "height": int(film_size[1]),
             }
         })
+        
 
 
     def prepare_next_frame(self, sensor: mi.Sensor) -> None:
