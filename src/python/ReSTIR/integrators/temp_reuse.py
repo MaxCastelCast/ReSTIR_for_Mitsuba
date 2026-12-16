@@ -3,7 +3,7 @@ import mitsuba as mi
 import drjit as dr
 from dataclasses import dataclass, field
 from typing import Tuple, Union
-from utils import *
+from utilsDI import *
 
 dr.set_flag(dr.JitFlag.Debug, True)
 
