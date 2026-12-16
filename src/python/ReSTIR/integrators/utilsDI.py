@@ -88,6 +88,8 @@ class Reservoir:
         # Replace the selected candidate with the new candidate
         self.select = dr.select(replace, candidate, self.select)
 
+        return replace
+
     # Final computation of the reservoir, must be called before merging reservoirs or getting the selected and W arguments
     def finalize(self, p_hat_selected: mi.Float, active: mi.Mask):
 
@@ -143,97 +145,51 @@ def eval_p_hat(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, candidate: 
 
     return p_hat_lum
 
-# Combines an arbitrary number of reservoir and returns the combined reservoirs
-def combine_reservoirs(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, bsdf: mi.BSDF, bsdf_ctx: mi.BSDFContext, sampler: mi.Sampler, active: mi.Mask, *reservoirs_mask_pairs : tuple[Reservoir, mi.Mask]) -> Reservoir:
-    # Initialize the return reservoire
-    width = dr.width(current_si.p)
-    s = Reservoir.empty(width)
-    M_total = dr.zeros(mi.Float, width)
+def accumulate_reservoir(scene: mi.Scene, current_si: mi.SurfaceInteraction3f, bsdf: mi.BSDF, bsdf_ctx: mi.BSDFContext, sampler: mi.Sampler, accumulator: Reservoir, incoming: Reservoir, M_total: mi.Float, selected_p_hat: mi.Float, active: mi.Mask) -> tuple[Reservoir, mi.Float, mi.Float]:
+    # 1. Validate incoming reservoir
+    active_r = active & (incoming.M > 0.0)
 
-    # Combine the reservoirs by adding their selected candidates and the associate reservoir weight
-    for r, valid_r in reservoirs_mask_pairs:
+    # 2. Evaluate selected candidate in current domain
+    p_hat = eval_p_hat(scene, current_si, incoming.select, bsdf, bsdf_ctx, sampler, active_r)
 
-        # Reservoir exists only where it contains samples
-        active_r = active & valid_r & (r.M > 0)
+    # 3. Compute resampling weight
+    reservoir_weight = p_hat * incoming.W * incoming.M
 
-        # We need to evaluate p_hat for the current pixel/surface_interaction so that the candidates can be used for the current context 
-        p_hat = eval_p_hat(scene, current_si, r.select, bsdf, bsdf_ctx, sampler, active_r)
+    # 4. Update accumulation reservoir
+    replace = accumulator.add_sample(candidate=incoming.select, reservoir_weight=reservoir_weight, rnd1D=sampler.next_1d(active_r), active=active_r)
 
-        # Compute their reservoir weight which is r_w = r.w_sum * (p_hat_current / p_hat_previous) : determine how this weight is important in this context compared to its original one
-        reservoir_weight = p_hat * r.W * r.M
+    # 5. Preserve target value of selected candidate
+    selected_p_hat = dr.select(replace, p_hat, selected_p_hat)
 
-        # Add this candidate in the new reservoir
-        s.add_sample(r.select, reservoir_weight, sampler.next_1d(active_r), active_r)
+    # 6. Preserve represented proposal count
+    M_total += dr.select(active_r, incoming.M, 0.0)
 
-        # Add the nb of samples of this reservoir to our combined reservoir nb
-        M_total += dr.select(active_r, r.M, 0.0)
-
-    # Set the total number of samples for the combined reservoir
-    s.M = M_total
-
-    active_s = active & (s.M > 0)
-
-    # Compute the new contribution weight for the selected sample of the combined reservoir
-    p_hat_select = eval_p_hat(scene, current_si, s.select, bsdf, bsdf_ctx, sampler, active_s)
-
-    active_s &= p_hat_select > 0
-    safe_M = dr.select(active_s, s.M, 1.0)
-    safe_p_hat = dr.select(active_s, p_hat_select, 1.0)
-
-    s.W = dr.select(active_s, s.w_sum / (safe_M * safe_p_hat), 0.0)
-
-    return s    
-
-# Gathers the reservoirs associated with the indexes
-def gather_reservoir(r_set: Reservoir, index: mi.UInt32, active: mi.Mask) -> Reservoir:
-
-    direction_sample_set = dr.gather(dtype=mi.DirectionSample3f, source=r_set.select.direction_sample, index=index, active=active)
-    pdf_set = dr.gather(dtype=mi.Float, source=r_set.select.pdf, index=index, active=active)
-    surface_position_set = dr.gather(dtype=mi.Point3f, source=r_set.select.surface_position, index=index, active=active)
-    surface_normal_set = dr.gather(dtype=mi.Normal3f, source=r_set.select.surface_normal, index=index, active=active)
+    return accumulator, M_total, selected_p_hat
 
 
-    candidate_set = Candidate(direction_sample=direction_sample_set, pdf=pdf_set, surface_position=surface_position_set, surface_normal=surface_normal_set)
-    w_sum_set = dr.gather(dtype=mi.Float, source=r_set.w_sum, index=index, active=active)
-    M_set = dr.gather(dtype=mi.Float, source=r_set.M, index=index, active=active)
-    W_set = dr.gather(dtype=mi.Float, source=r_set.W, index=index, active=active)
-
-    return Reservoir(select=candidate_set, w_sum=w_sum_set, W=W_set, M=M_set)
-
-# Store resulting reservoir for next frame
-# dr.scatter() modifies its target in place
-def scatter_reservoir(previous: Reservoir, current: Reservoir, index: mi.UInt32, active: mi.Mask):
-
-    dr.scatter(previous.select.direction_sample, current.select.direction_sample, index, active=active)
-    dr.scatter(previous.select.pdf, current.select.pdf, index, active=active)
-    dr.scatter(previous.select.surface_position, current.select.surface_position, index, active=active)
-    dr.scatter(previous.select.surface_normal, current.select.surface_normal, index, active=active)
-
-    dr.scatter(previous.w_sum, current.w_sum, index, active=active)
-    dr.scatter(previous.M, current.M, index, active=active)
-    dr.scatter(previous.W, current.W, index, active=active)
 
 # Get the indexes of the previous frame reservoirs that correspond to the current frame pixels
-def eval_previous_index(si: mi.SurfaceInteraction3f, previous_sensor: mi.Sensor, current_sensor: mi.Sensor, sampler: mi.Sampler,  film_width: int, film_height: int, pixel_index: mi.UInt32, active: mi.Mask) -> tuple[mi.UInt32, mi.Bool]:
+def eval_previous_index(si: mi.SurfaceInteraction3f, previous_world_to_sample: mi.Matrix4f, film_width: int, film_height: int, active: mi.Mask) -> tuple[mi.UInt32, mi.Mask]:
 
-    # Current world-space surface point -> previous sensor
-    ds, _ = previous_sensor.sample_direction(si, sampler.next_2d(active), active)
-
-    # Sensor could successfully connect to this point
-    valid = active & (ds.pdf > 0)
+    world_position = mi.Vector4f(si.p.x, si.p.y, si.p.z, 1.0)
+    projected_position = previous_world_to_sample @ world_position
+    valid = active & (projected_position.w > 0.0) & dr.isfinite(projected_position.w)
+    safe_w = dr.select(valid, projected_position.w, 1.0)
 
     # film coordinates
-    x = ds.uv.x
-    y = ds.uv.y
+    u = projected_position.x / safe_w
+    v = projected_position.y / safe_w
+    z = projected_position.z / safe_w
 
     # Reprojection must fall inside the image
-    valid &= ((x >= 0.0) & (x < film_width) & (y >= 0.0) & (y < film_height))
+    valid &= dr.isfinite(u) & dr.isfinite(v) & dr.isfinite(z)
+    valid &= (u >= 0.0) & (u < 1.0) & (v >= 0.0) & (v < 1.0)
+    valid &= (z >= 0.0) & (z <= 1.0)
 
-     # film coordinates -> discrete pixel
-    previous_x = mi.UInt32(dr.clamp(x, 0, film_width - 1))
-    previous_y = mi.UInt32(dr.clamp(y, 0, film_height - 1))
+    # film coordinates -> discrete pixel
+    previous_x = mi.UInt32(dr.floor(u * film_width))
+    previous_y = mi.UInt32(dr.floor(v * film_height))
 
-    # 2D pixel -> collumn-major reservoir index
     previous_index = previous_x + previous_y * film_width
 
     return previous_index, valid
@@ -283,4 +239,13 @@ def validate_surface_similarity(current_position: mi.Point3f, current_normal: mi
     normal_similarity = dr.dot( dr.normalize(candidate_normal), dr.normalize(current_normal),)
 
     return (active & (position_error < POSITION_THRESHOLD) & (normal_similarity > NORMAL_THRESHOLD))
+
+
+
+def compute_world_to_sample(sensor: mi.Sensor) -> mi.Matrix4f:
+
+    world_to_camera = sensor.world_transform().inverse()
+    camera_to_sample = sensor.projection_transform()
+
+    return camera_to_sample.matrix @ world_to_camera.matrix
 

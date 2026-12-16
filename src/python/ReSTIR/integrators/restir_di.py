@@ -3,7 +3,7 @@ import mitsuba as mi
 import drjit as dr
 from dataclasses import dataclass, field
 from typing import Tuple, Union
-from utils import *
+from utilsDI import *
 
 POSITION_THRESHOLD = 0.05
 NORMAL_THRESHOLD = 0.9
@@ -11,15 +11,17 @@ NORMAL_THRESHOLD = 0.9
 SPATIAL_NEIGHBOR_COUNT = 10
 SPATIAL_NEIGHBOR_RADIUS = 10
 
+IS_TEMPORAL_ACTIVE = True
+IS_SPACIAL_ACTIVE = True
+
 class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
 
     # Grid containing the reservoirs of the previous frame
     previousGrid: Reservoir = None
     currentGrid: Reservoir = None
-    
-    previous_camera: mi.Sensor = None
+    previous_world_to_sample: mi.Matrix4f = None
 
-    # Previous camera position
+    
 
     def __init__(self, props):
         super().__init__(props)
@@ -53,53 +55,16 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
 
 
     def prepare_frame(self, sensor: mi.Sensor) -> None:
-        if self.previous_camera is not None:
-            return
+            if self.previous_world_to_sample is not None:
+                return
 
-        if not isinstance(sensor, mi.ProjectiveCamera):
-            raise TypeError(
-                f"ReSTIR DI requires a ProjectiveCamera, got {type(sensor)}"
-            )
-
-        film = sensor.film()
-        film_size = film.crop_size()
-
-        # Convert the JIT transform to a scalar CPU transform
-        to_world = mi.ScalarTransform4f(
-            dr.slice(sensor.world_transform().matrix, 0)
-        )
-
-        self.previous_camera = mi.load_dict({
-            "type": "perspective",
-            "to_world": to_world,
-
-            # Preserve the original projection parameters
-            "fov": float(dr.slice(mi.traverse(sensor)["x_fov"], 0)),
-            "fov_axis": "x",
-            "near_clip": sensor.near_clip(),
-            "far_clip": sensor.far_clip(),
-
-            "film": {
-                "type": "hdrfilm",
-                "width": int(film_size[0]),
-                "height": int(film_size[1]),
-            }
-        })
+            self.previous_world_to_sample = compute_world_to_sample(sensor)
+            dr.eval(self.previous_world_to_sample)
 
 
     def prepare_next_frame(self, sensor: mi.Sensor) -> None:
-        if self.previous_camera is None:
-            return
-
-        # Extract current camera transform as a scalar transform
-        to_world = mi.ScalarTransform4f(
-            dr.slice(sensor.world_transform().matrix, 0)
-        )
-
-        # Update previous_camera
-        params = mi.traverse(self.previous_camera)
-        params["to_world"] = mi.Transform4f(to_world)
-        params.update()
+            self.previous_world_to_sample = compute_world_to_sample(sensor)
+            dr.eval(self.previous_world_to_sample)
 
     def sample_rays(
             self,
@@ -184,13 +149,7 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
             return ray, weight, splatting_pos, pixel_index
 
     # Main rendering loop
-    def render(self: mi.SamplingIntegrator,
-                   scene: mi.Scene,
-                   sensor: Union[int, mi.Sensor] = 0,
-                   seed: mi.UInt32 = 0,
-                   spp: int = 0,
-                   develop: bool = True,
-                   evaluate: bool = True) -> mi.TensorXf:
+    def render(self: mi.SamplingIntegrator, scene: mi.Scene, sensor: Union[int, mi.Sensor] = 0, seed: mi.UInt32 = 0, spp: int = 0, develop: bool = True, evaluate: bool = True) -> mi.TensorXf:
             if not develop:
                 raise Exception("develop=True must be specified when "
                                 "invoking AD integrators")
@@ -232,57 +191,18 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
                 initial_reservoir, si, valid_ray, direct_emission = self.sample_initial_reservoir(scene, sampler, ray, mi.Bool(True))
 
                 sampler.schedule_state()
-                dr.eval(initial_reservoir.w_sum, 
-                        initial_reservoir.M, 
-                        initial_reservoir.W, 
-                        initial_reservoir.select.pdf, 
-                        initial_reservoir.select.surface_position,
-                        initial_reservoir.select.surface_normal,
-                        initial_reservoir.select.direction_sample.p, 
-                        initial_reservoir.select.direction_sample.d, 
-                        initial_reservoir.select.direction_sample.dist,
-                        initial_reservoir.select.direction_sample.n, 
-                        initial_reservoir.select.direction_sample.uv, 
-                        si.p, si.n, si.sh_frame.n, si.wi, si.uv, 
-                        valid_ray, direct_emission
-                    )
-
+                dr.eval(initial_reservoir, si, valid_ray, direct_emission)
+                        
+                # PHASE 2
                 temporal_reservoir = self.sample_temporal_reuse(scene, sensor, sampler, ray, si, initial_reservoir, valid_ray, film_width, film_height, pixel_index)
 
                 sampler.schedule_state()
-                dr.eval(
-                    temporal_reservoir.w_sum,
-                    temporal_reservoir.M,
-                    temporal_reservoir.W,
-                    temporal_reservoir.select.pdf,
-                    temporal_reservoir.select.surface_position,
-                    temporal_reservoir.select.surface_normal,
-
-                    temporal_reservoir.select.direction_sample.p,
-                    temporal_reservoir.select.direction_sample.d,
-                    temporal_reservoir.select.direction_sample.dist,
-                    temporal_reservoir.select.direction_sample.n,
-                    temporal_reservoir.select.direction_sample.uv,
-                )
+                dr.eval(temporal_reservoir)
 
                 spacial_reservoir = self.sample_spacial_reuse(scene, sampler, ray, si, temporal_reservoir, valid_ray, film_width, film_height, pixel_index)
 
                 sampler.schedule_state()
-                dr.eval(
-                    spacial_reservoir.w_sum,
-                    spacial_reservoir.M,
-                    spacial_reservoir.W,
-                    spacial_reservoir.select.pdf,
-                    spacial_reservoir.select.surface_position,
-                    spacial_reservoir.select.surface_normal,
-
-                    spacial_reservoir.select.direction_sample.p,
-                    spacial_reservoir.select.direction_sample.d,
-                    spacial_reservoir.select.direction_sample.dist,
-                    spacial_reservoir.select.direction_sample.n,
-                    spacial_reservoir.select.direction_sample.uv,
-                )
-
+                dr.eval(spacial_reservoir)
 
                 L = self.evaluate_reservoir(scene, sampler, ray, si, spacial_reservoir, valid_ray, direct_emission)
 
@@ -291,20 +211,10 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
                 
 
                 # Store resulting reservoir for next frame
-                scatter_reservoir(self.currentGrid, temporal_reservoir, pixel_index, valid_ray)
+                dr.scatter(self.currentGrid, temporal_reservoir, pixel_index, valid_ray)
 
                 sampler.schedule_state()
-                dr.eval(
-                    self.currentGrid.w_sum,
-                    self.currentGrid.M,
-                    self.currentGrid.W,
-                    self.currentGrid.select.pdf,
-                    self.currentGrid.select.direction_sample.p,
-                    self.currentGrid.select.direction_sample.d,
-                    self.currentGrid.select.direction_sample.dist,
-                    self.currentGrid.select.direction_sample.n,
-                    self.currentGrid.select.direction_sample.uv,
-                )
+                dr.eval(self.currentGrid)
 
                 self.previousGrid, self.currentGrid = (self.currentGrid, self.previousGrid)
                 #self.prepare_next_frame(sensor)
@@ -334,8 +244,7 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
     
                 return film.develop()
         
-
-
+    @dr.syntax
     def sample_initial_reservoir(self, scene: mi.Scene, sampler: mi.Sampler, ray: mi.RayDifferential3f, active: mi.Mask = True) -> tuple[Reservoir, mi.SurfaceInteraction3f, mi.Mask, mi.Spectrum]:
         # Get the current intersection with the scene
         si = scene.ray_intersect(ray, ray_flags = mi.RayFlags.All, coherent = True, active = active)
@@ -354,7 +263,10 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
         bsdf_ctx = mi.BSDFContext()
 
         # Add the Emitter Samples inside the reservoir
-        for _ in range(self.emitter_samples):
+
+        i = mi.UInt32(0)
+
+        while dr.hint(i < self.emitter_samples, mode="symbolic"):
             # Sample an emitter point in the scene, we set visibility check to false because our target function is p_hat = BRDF(x) * L_e(x) * G(x)
             # ds : direction sample
             # emitter_weight : the pixel value at the emitter divided by the emitter sampling pdf : L_e(y) / pdf_emitter(y)
@@ -394,8 +306,12 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
             # The added random number is needed to detemine if this candidate succesfully replaces the currently selected candidate or not
             current_reservoir.add_sample(candidate= candidate, reservoir_weight= reservoir_weight, rnd1D= sampler.next_1d(active_e), active= active_e)
 
+            i += 1
+
         # Add the BSDF Samples inside the reservoir
-        for _ in range(self.bsdf_samples):
+        i = mi.UInt32(0)
+
+        while dr.hint(i < self.bsdf_samples, mode="symbolic"):
             # Sample a bsdf point in the scene from the intersection point si
             # bs : bsdf sample obtained (not directly a direction sample!)
             # bsdf_weight : the bsdf evaluation divided by the probability of sampling that value : bs_val = BSDF(x) = p_bsdf(x)
@@ -452,80 +368,117 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
             # The added random number is needed to detemine if this candidate succesfully replaces the currently selected candidate or not
             current_reservoir.add_sample(candidate=candidate, reservoir_weight=reservoir_weight, rnd1D= sampler.next_1d(active_b), active= active_b)
 
+            i += 1
+
         
         #  Compute the contribution weight W of the current reservoir
-        p_hat_current = eval_p_hat(
-            scene,
-            si,
-            current_reservoir.select,
-            bsdf,
-            bsdf_ctx,
-            sampler,
-            active
-        )
-
-        current_reservoir.finalize(
-            p_hat_current,
-            active
-        )
+        p_hat_current = eval_p_hat(scene, si, current_reservoir.select, bsdf, bsdf_ctx, sampler, active)
+        current_reservoir.finalize(p_hat_current, active)
 
         return (current_reservoir, si, valid_ray, direct_emission)
 
 
     def sample_temporal_reuse(self, scene: mi.Scene, sensor: mi.Sensor, sampler: mi.Sampler, ray: mi.RayDifferential3f, si: mi.SurfaceInteraction3f, initial_reservoir: Reservoir, valid_ray: mi.Mask, film_width: int, film_height: int, pixel_index: mi.UInt32) -> Reservoir:
-        active = valid_ray
-
+    
         # No temporal history yet
-        if self.previous_camera is None:
+        if dr.hint(not IS_TEMPORAL_ACTIVE or self.previous_world_to_sample is None, mode="scalar"):
             return initial_reservoir
 
+        active = valid_ray
+        width = dr.width(pixel_index)
         bsdf = si.bsdf(ray)
         bsdf_ctx = mi.BSDFContext()
 
         # 1) Determine which temporal sample corresponds to our current pixel
-        previous_index, valid_reprojection = eval_previous_index(si, self.previous_camera, sensor, sampler, film_width, film_height, pixel_index, active)
+        previous_index, valid_reprojection = eval_previous_index(si,  self.previous_world_to_sample, film_width, film_height, active)
 
         # Gather previous-frame reservoir
-        previous_reservoir = gather_reservoir(self.previousGrid, previous_index, valid_reprojection)
+        previous_reservoir = dr.gather(Reservoir, self.previousGrid, previous_index, active=valid_reprojection)
 
         # /!\ We have to first check if we can use temporal reuse with geometry similarity tests 
         # Use geometric check to verify if the temporal sample is useful for our current geometry
         valid_history = validate_surface_similarity(si.p, si.n, previous_reservoir.select.surface_position, previous_reservoir.select.surface_normal, valid_reprojection)
 
-        
-        # 2) Merge this reservoir with the current reservoir
-        temporal_reservoir = combine_reservoirs(scene, si, bsdf, bsdf_ctx, sampler, active , (initial_reservoir, active), (previous_reservoir, valid_history))
+        # 4. Initialize accumulator
+        accumulator = Reservoir.empty(width)
+        M_total = dr.zeros(mi.Float, width)
+        selected_p_hat = dr.zeros(mi.Float, width)
 
-        return temporal_reservoir
+        # 5. Combine the initial and previous reservoirs
+        i = mi.UInt32(0)
 
+        while dr.hint(i < 2, mode="symbolic"):
+
+            # Select the incoming reservoir and its validity mask
+            incoming = dr.select(i == 0, initial_reservoir, previous_reservoir)
+            valid_incoming = dr.select(i == 0, active, valid_history)
+
+            # Accumulate the incoming reservoir
+            accumulator, M_total, selected_p_hat = accumulate_reservoir(scene=scene, current_si=si, bsdf=bsdf, bsdf_ctx=bsdf_ctx, sampler=sampler, accumulator=accumulator, incoming=incoming, M_total=M_total, selected_p_hat=selected_p_hat, active=valid_incoming)
+
+            i += 1
+
+        # 6. Finalize combined reservoir
+        accumulator.M = M_total
+        accumulator.finalize(p_hat_selected=selected_p_hat, active=active)
+
+        # Associate reservoir with current surface
+        accumulator.select.surface_position = si.p
+        accumulator.select.surface_normal = si.n
+
+        return accumulator
+
+    @dr.syntax
     def sample_spacial_reuse(self, scene: mi.Scene, sampler: mi.Sampler, ray: mi.RayDifferential3f, si: mi.SurfaceInteraction3f, temporal_reservoir: Reservoir, valid_ray: mi.Mask, film_width: int, film_height: int, pixel_index: mi.UInt32) -> Reservoir:
+        
+        if dr.hint(not IS_SPACIAL_ACTIVE, mode="scalar"):
+            return temporal_reservoir
+        
         active = valid_ray
+        width = dr.width(pixel_index)
         bsdf = si.bsdf(ray)
         bsdf_ctx = mi.BSDFContext()
 
-        # Create a list of reservoir to be combined later on at the end
-        reservoirs = [(temporal_reservoir, active)]
-        
-        # Concatenate the reservoir samples to be combined at the end
-        for _ in range(SPATIAL_NEIGHBOR_COUNT):
-            # 1) Determine which spacial samples correspond t our current pixels
-            neighbor_index, valid_neighbors = eval_selected_neighbor(sampler, film_width, film_height, pixel_index, SPATIAL_NEIGHBOR_RADIUS, active)
+        # 1. Initialize accumulator
+        accumulator = Reservoir.empty(width)
+        M_total = dr.zeros(mi.Float, width)
+        selected_p_hat = dr.zeros(mi.Float, width)
 
-            # Gather the neighbors
-            neighbor_reservoir = gather_reservoir(temporal_reservoir, neighbor_index, valid_neighbors)
+        # 2. Iterate over the canonical reservoir and spatial neighbors
+        i = mi.UInt32(0)
 
-            # /!\ We have to first check if we can use spacial reuse with geometry similarity tests 
-            # Use geometric check to verify if the temporal sample is useful for our current geometry
+        while dr.hint(i < SPATIAL_NEIGHBOR_COUNT + 1, mode="symbolic"):
+
+            # Determine whether we are processing the canonical reservoir
+            is_canonical = i == 0
+
+            # Sample a neighboring pixel only for non-canonical iterations
+            neighbor_index, valid_neighbors = eval_selected_neighbor(sampler, film_width, film_height, pixel_index, SPATIAL_NEIGHBOR_RADIUS, active & ~is_canonical)
+
+            # Gather neighboring reservoir
+            neighbor_reservoir = dr.gather(Reservoir, temporal_reservoir, neighbor_index, active=valid_neighbors)
+
+            # Validate geometric compatibility
             valid_neighborhood = validate_surface_similarity(si.p, si.n, neighbor_reservoir.select.surface_position, neighbor_reservoir.select.surface_normal, valid_neighbors)
 
-            # Append the reservoir to our list of reservoirs
-            reservoirs.append((neighbor_reservoir, valid_neighborhood))
+            # Select the incoming reservoir and its validity mask
+            incoming = dr.select(is_canonical, temporal_reservoir, neighbor_reservoir)
+            valid_incoming = dr.select(is_canonical, active, valid_neighborhood)
 
+            # Accumulate the incoming reservoir
+            accumulator, M_total, selected_p_hat = accumulate_reservoir(scene=scene, current_si=si, bsdf=bsdf, bsdf_ctx=bsdf_ctx, sampler=sampler, accumulator=accumulator, incoming=incoming, M_total=M_total, selected_p_hat=selected_p_hat, active=valid_incoming)
 
-        # 2) Merge all the neighbor reservoirs with the current reservoir
-        spacial_reservoir = combine_reservoirs(scene, si, bsdf, bsdf_ctx, sampler, active, *reservoirs)
+            i += 1
 
-        return spacial_reservoir
+        # 4. Finalize combined reservoir
+        accumulator.M = M_total
+        accumulator.finalize(p_hat_selected=selected_p_hat, active=active)
+
+        # Associate reservoir with current surface
+        accumulator.select.surface_position = si.p
+        accumulator.select.surface_normal = si.n
+
+        return accumulator
 
 
 
@@ -544,7 +497,6 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
         p_hat_X_spectrum = eval_p_hat_spectrum(scene, si, selected_candidate, bsdf, bsdf_ctx, sampler, active)
         p_hat = eval_p_hat(scene, si, selected_candidate, bsdf, bsdf_ctx, sampler, active)
 
-        
         # Trace a ray from the original intersection point to the selected candidate point and check for visibility
         shadow_ray = si.spawn_ray_to(selected_candidate.direction_sample.p)
 
