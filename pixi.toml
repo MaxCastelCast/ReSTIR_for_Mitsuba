@@ -50,11 +50,11 @@ bash -c '
     exec python -u -m viewer --variant cuda_ad_rgb
 '
 """
-cwd = "integrators"
+cwd = "src/python/ReSTIR/integrators"
 env = { RESTIR_DEBUG = "1" }
 
 # Launch the ReSTIR viewer using LLVM (CPU)
 [tasks.viewer-llvm]
 cmd = "bash -c 'python -u -m viewer --variant llvm_ad_rgb'"
-cwd = "integrators"
+cwd = "src/python/ReSTIR/integrators"
 env = { RESTIR_DEBUG = "1" }

@@ -34,3 +34,6 @@ __pycache__
 /docs/src/quickstart
 /docs/src/generated
 /docs/resources
+
+# Pixi generated environments
+.pixi/
