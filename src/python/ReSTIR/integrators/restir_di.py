@@ -8,7 +8,7 @@ from utilsDI import *
 POSITION_THRESHOLD = 0.05
 NORMAL_THRESHOLD = 0.9
 
-SPATIAL_NEIGHBOR_COUNT = 10
+SPATIAL_NEIGHBOR_COUNT = 3
 SPATIAL_NEIGHBOR_RADIUS = 10
 
 IS_TEMPORAL_ACTIVE = True
@@ -66,12 +66,8 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
             self.previous_world_to_sample = compute_world_to_sample(sensor)
             dr.eval(self.previous_world_to_sample)
 
-    def sample_rays(
-            self,
-            scene: mi.Scene,
-            sensor: mi.Sensor,
-            sampler: mi.Sampler,
-        ) -> Tuple[mi.RayDifferential3f, mi.Spectrum, mi.Vector2f, mi.Float]:
+
+    def sample_rays(self, scene: mi.Scene, sensor: mi.Sensor, sampler: mi.Sampler) -> Tuple[mi.RayDifferential3f, mi.Spectrum, mi.Vector2f, mi.Float]:
             """
             Sample a 2D grid of primary rays for a given sensor
     
@@ -114,7 +110,7 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
             pos += mi.Vector2i(film.crop_offset())
     
             # Cast to floating point and add random offset
-            pos_f = mi.Vector2f(pos) + sampler.next_2d()
+            pos_f = mi.Vector2f(pos) + 0.5
     
             # Re-scale the position to [0, 1]^2
             scale = dr.rcp(mi.ScalarVector2f(film.crop_size()))
@@ -180,9 +176,6 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
                     self.previousGrid = Reservoir.empty(pixel_count)
                     self.currentGrid  = Reservoir.empty(pixel_count)
 
-                # if self.previous_camera is None:
-                #     self.prepare_frame(sensor)
-    
                 # Generate a set of rays starting at the sensor + their discrete pixel indices
                 ray, weight, splatting_pos, pixel_index = self.sample_rays(scene, sensor, sampler)
 
@@ -209,7 +202,6 @@ class Restir_Di_Integrator(mi.ad.integrators.common.ADIntegrator):
                 valid = valid_ray
                 aovs = []
                 
-
                 # Store resulting reservoir for next frame
                 dr.scatter(self.currentGrid, temporal_reservoir, pixel_index, valid_ray)
 

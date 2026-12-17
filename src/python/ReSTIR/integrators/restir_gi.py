@@ -80,7 +80,7 @@ class Restir_Gi_Integrator(mi.ad.integrators.common.ADIntegrator):
             pos += mi.Vector2i(film.crop_offset())
     
             # Cast to floating point and add random offset
-            pos_f = mi.Vector2f(pos) + sampler.next_2d()
+            pos_f = mi.Vector2f(pos) + 0.5
     
             # Re-scale the position to [0, 1]^2
             scale = dr.rcp(mi.ScalarVector2f(film.crop_size()))
